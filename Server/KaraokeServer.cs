@@ -263,7 +263,15 @@ internal sealed class KaraokeServer : IDisposable
                     bool? gpu = root.TryGetProperty("useGpu", out var gp) && (gp.ValueKind == JsonValueKind.True || gp.ValueKind == JsonValueKind.False) ? gp.GetBoolean() : null;
                     int? off = root.TryGetProperty("syncOffsetMs", out var op) && op.ValueKind == JsonValueKind.Number ? op.GetInt32() : null;
                     int? cacheMb = root.TryGetProperty("cacheMaxMb", out var cp) && cp.ValueKind == JsonValueKind.Number ? cp.GetInt32() : null;
-                    _engine.UpdateConfig(vg, mv, mode, gpu, off, cacheMb);
+                    StemGains? stemGains = null;
+                    if (root.TryGetProperty("stemGains", out var sg) && sg.ValueKind == JsonValueKind.Object)
+                    {
+                        static float ReadGain(JsonElement obj, string name) =>
+                            obj.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetSingle() : 1f;
+                        stemGains = new StemGains(ReadGain(sg, "lead"), ReadGain(sg, "backing"), ReadGain(sg, "instrumental"));
+                    }
+                    bool? denoise = root.TryGetProperty("denoise", out var dn) && (dn.ValueKind == JsonValueKind.True || dn.ValueKind == JsonValueKind.False) ? dn.GetBoolean() : null;
+                    _engine.UpdateConfig(vg, mv, mode, gpu, off, cacheMb, stemGains, denoise);
                     break;
                 }
                 case "clear_cache":
@@ -410,14 +418,23 @@ internal sealed class KaraokeServer : IDisposable
         return JsonSerializer.Serialize(new
         {
             type = "status",
+            apiVersion = DualStemEngine.ApiVersion,
             enabled = s.Enabled,
             state = s.State,
             provider = s.Provider,
             mode = s.Mode,
             vocalGain = s.VocalGain,
+            stemGains = new
+            {
+                lead = s.StemGains.Lead,
+                backing = s.StemGains.Backing,
+                instrumental = s.StemGains.Instrumental,
+            },
             masterVolume = s.MasterVolume,
             trackId = s.TrackId,
             separatedPct = s.SeparatedPct,
+            instRequested = s.InstRequested,
+            instSeparatedPct = s.InstSeparatedPct,
             fromCache = s.FromCache,
             cacheEntries = s.CacheEntries,
             cacheMb = s.CacheMb,

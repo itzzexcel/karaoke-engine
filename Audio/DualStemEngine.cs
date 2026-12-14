@@ -10,22 +10,108 @@ using System.Threading.Tasks;
 
 namespace KaraokeEngine.Audio;
 
+/// <summary>
+/// One separated model output for a track (KARA_2 "karaoke" or Inst_HQ_3 "instrumental"),
+/// filled chunk by chunk and cached on disk as a KRK1 file once complete.
+/// </summary>
+internal sealed class StemLane
+{
+    public required string Mode { get; init; } // karaoke | instrumental (model + cache key)
+    public required short[] Pcm16 { get; init; }
+
+    // 0 = pending, 1 = separating, 2 = AI ready
+    public byte[] ChunkState { get; set; } = Array.Empty<byte>();
+    public int ChunkFrames { get; set; } = 261120;
+    public int StepFrames { get; set; } = 252300;
+    public string ModelHash8 { get; set; } = "";
+    public bool FromCache { get; set; }
+    public bool SavedToCache { get; set; }
+
+    public bool IsFullySeparated
+    {
+        get
+        {
+            byte[] st = ChunkState;
+            if (st.Length == 0) return false;
+            for (int i = 0; i < st.Length; i++)
+            {
+                if (st[i] != 2) return false;
+            }
+            return true;
+        }
+    }
+
+    public int ReadyPct
+    {
+        get
+        {
+            byte[] st = ChunkState;
+            if (st.Length == 0) return 0;
+            int ready = 0;
+            for (int i = 0; i < st.Length; i++)
+            {
+                if (st[i] == 2) ready++;
+            }
+            return (int)Math.Round(100.0 * ready / st.Length);
+        }
+    }
+
+    /// <summary>True when the AI stem covers <paramref name="frame"/> (including the previous chunk's overlap tail).</summary>
+    public bool IsReadyAt(int frame)
+    {
+        byte[] st = ChunkState;
+        if (st.Length == 0) return false;
+        int step = Math.Max(1, StepFrames);
+        int idx = Math.Clamp(frame / step, 0, st.Length - 1);
+        return st[idx] == 2 || (idx > 0 && st[idx - 1] == 2 && frame < (idx - 1) * step + ChunkFrames);
+    }
+
+    public static StemLane CreateEmpty(string mode, int sampleCount, int chunkFrames, int stepFrames, int totalFrames, string modelHash8)
+        => new()
+        {
+            Mode = mode,
+            Pcm16 = new short[sampleCount],
+            ChunkFrames = chunkFrames,
+            StepFrames = stepFrames,
+            ChunkState = new byte[Math.Max(1, (int)Math.Ceiling(totalFrames / (double)stepFrames))],
+            ModelHash8 = modelHash8,
+        };
+
+    public static StemLane CreateCached(string mode, short[] pcm16, int chunkFrames, int stepFrames, int totalFrames, string modelHash8)
+    {
+        byte[] allReady = new byte[Math.Max(1, (int)Math.Ceiling(totalFrames / (double)stepFrames))];
+        Array.Fill(allReady, (byte)2);
+        return new StemLane
+        {
+            Mode = mode,
+            Pcm16 = pcm16,
+            ChunkFrames = chunkFrames,
+            StepFrames = stepFrames,
+            ChunkState = allReady,
+            ModelHash8 = modelHash8,
+            FromCache = true,
+            SavedToCache = true,
+        };
+    }
+}
+
 internal sealed class TrackBuffer
 {
     public required string TrackId { get; init; }
     public required string Title { get; init; }
     public required short[] OriginalPcm16 { get; init; }
-    public required short[] InstrumentalPcm16 { get; init; }
     public int TotalFrames => OriginalPcm16.Length / 2;
 
-    // 0 = pending/DSP, 1 = separating, 2 = AI ready
-    public byte[] ChunkState { get; set; } = Array.Empty<byte>();
-    public int ChunkFrames { get; set; } = 261120;
-    public int StepFrames { get; set; } = 252300;
-    public string SeparatedForMode { get; set; } = "";
-    public bool FromCache { get; set; }
-    public bool SavedInstToCache { get; set; }
-    public string ModelHash8 { get; set; } = "";
+    /// <summary>KARA_2 output: instrumental + backing vocals (lead removed).</summary>
+    public required StemLane Kara { get; init; }
+
+    /// <summary>Inst_HQ_3 output: pure instrumental. Created lazily when the mixer needs it.</summary>
+    public StemLane? Inst { get; set; }
+
+    /// <summary>Set once the mixer needed the Inst lane for this track; the lane is then completed and cached.</summary>
+    public bool InstRequested { get; set; }
+
+    public bool FromCache => Kara.FromCache;
 }
 
 internal sealed record EngineStatusSnapshot(
@@ -34,9 +120,12 @@ internal sealed record EngineStatusSnapshot(
     string Provider,
     string Mode,
     float VocalGain,
+    StemGains StemGains,
     float MasterVolume,
     string TrackId,
     int SeparatedPct,
+    bool InstRequested,
+    int InstSeparatedPct,
     bool FromCache,
     int CacheEntries,
     double CacheMb,
@@ -57,7 +146,13 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
     [DllImport("avrt.dll", SetLastError = true)]
     private static extern bool AvRevertMmThreadCharacteristics(IntPtr avrtHandle);
 
-    private readonly OnnxStemSeparator _separator = new();
+    public const int ApiVersion = 2;
+    private const string KaraMode = "karaoke";
+    private const string InstMode = "instrumental";
+
+    // One ONNX session per model so the lazy Inst_HQ_3 pass never evicts KARA_2 (and vice versa)
+    private readonly OnnxStemSeparator _karaSep = new();
+    private readonly OnnxStemSeparator _instSep = new();
     private DspVocalSuppressor _dsp = new(TidalStreamFetcher.TargetSampleRate);
     private readonly TidalStreamFetcher _fetcher = new();
     private readonly TidalSessionMuter _muter = new();
@@ -69,7 +164,6 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
     private TrackBuffer? _preloadedTrack;
     private CancellationTokenSource? _loadCts;
     private CancellationTokenSource? _preloadCts;
-    private CancellationTokenSource? _modeSwitchCts;
     private CancellationTokenSource? _disableStopCts;
     private Thread? _workerThread;
     private readonly CancellationTokenSource _shutdownCts = new();
@@ -87,10 +181,15 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
     // Runtime configuration / state
     private volatile bool _enabled;
     private volatile bool _playing;
-    private volatile string _mode = "karaoke"; // karaoke | instrumental | dsp
+    private volatile string _mode = "stems"; // stems | dsp
     private volatile bool _useGpu = true;
-    private volatile float _targetVocalGain = 0.15f;
-    private volatile float _smoothedVocalGain = 0.15f;
+    private volatile bool _denoise = true; // UVR-style (f(x) - f(-x)) / 2: removes the model hiss floor, 2x inference
+    private volatile float _targetLeadGain = 0.15f;
+    private volatile float _targetBackingGain = 1.0f;
+    private volatile float _targetInstGain = 1.0f;
+    private float _smoothedLeadGain = 0.15f;
+    private float _smoothedBackingGain = 1.0f;
+    private float _smoothedInstGain = 1.0f;
     private volatile float _targetMasterVolume = 1.0f;
     private volatile float _smoothedMasterVolume = 1.0f;
     private volatile int _syncOffsetMs;
@@ -107,6 +206,7 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
     private double _rateMultiplier = 1.0;
     private double _filteredDriftSec = 0.0;
     private float _aiCrossfade = 0f;
+    private float _instCrossfade = 0f;
     private float _seekFadeGain = 1f;
     private float _playFadeGain = 0f;
     private float _handoffGain = 1f;
@@ -141,6 +241,7 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
     private double _lastChunkMs;
     private string? _lastError;
     private readonly SemaphoreSlim _downloadLock = new(1, 1);
+    private readonly Dictionary<string, DateTime> _lastDownloadAttemptUtc = new(StringComparer.OrdinalIgnoreCase);
 
     public WaveFormat WaveFormat => _waveFormat;
 
@@ -162,25 +263,25 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
         var track = _activeTrack;
 
         int sepPct = 0;
-        if (track != null && track.ChunkState.Length > 0)
+        if (track != null && track.Kara.ChunkState.Length > 0)
         {
-            int ready = 0;
-            for (int i = 0; i < track.ChunkState.Length; i++)
-            {
-                if (track.ChunkState[i] == 2) ready++;
-            }
-            sepPct = (int)Math.Round(100.0 * ready / track.ChunkState.Length);
+            sepPct = track.Kara.ReadyPct;
         }
         else if (!string.IsNullOrEmpty(_loadingTrackId))
         {
             sepPct = _loadingSeparatedPct;
         }
 
+        StemLane? instLane = track?.Inst;
+        bool instRequested = track != null && (track.InstRequested || (_mode != "dsp" && CurrentGains.NeedsInstrumentalStem));
+        int instPct = instLane != null ? instLane.ReadyPct : 0;
+
+        bool anySepLoaded = _karaSep.IsLoaded || _instSep.IsLoaded;
         string provider = _mode == "dsp"
             ? "DSP"
-            : (track != null && track.FromCache && !_separator.IsLoaded
+            : (track != null && track.FromCache && !anySepLoaded
                 ? "Cached"
-                : (_separator.IsLoaded ? _separator.ActiveProvider : "DSP"));
+                : (_karaSep.IsLoaded ? _karaSep.ActiveProvider : (_instSep.IsLoaded ? _instSep.ActiveProvider : "DSP")));
         (int cacheEntries, double cacheMb) = _cache.GetStats();
 
         return new EngineStatusSnapshot(
@@ -188,10 +289,13 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
             State: _state,
             Provider: provider,
             Mode: _mode,
-            VocalGain: _targetVocalGain,
+            VocalGain: _targetLeadGain,
+            StemGains: CurrentGains,
             MasterVolume: _targetMasterVolume,
             TrackId: track?.TrackId ?? _loadingTrackId,
             SeparatedPct: sepPct,
+            InstRequested: instRequested,
+            InstSeparatedPct: instPct,
             FromCache: track?.FromCache ?? false,
             CacheEntries: cacheEntries,
             CacheMb: cacheMb,
@@ -202,6 +306,19 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
             Error: _lastError
         );
     }
+
+    private StemGains CurrentGains => new(_targetLeadGain, _targetBackingGain, _targetInstGain);
+
+    /// <summary>Starts the smoothed stem gains at unity (original mix) so they melt toward the targets.</summary>
+    private void ResetSmoothedGainsToUnity()
+    {
+        _smoothedLeadGain = 1.0f;
+        _smoothedBackingGain = 1.0f;
+        _smoothedInstGain = 1.0f;
+    }
+
+    private bool IsAiReadyAtFrame(TrackBuffer track, double frame)
+        => _mode != "dsp" && track.Kara.IsReadyAt((int)Math.Max(0.0, frame));
 
     private void QueueAudioSeek(double targetFrame, bool fadeIn, bool resetDsp, bool startInAi = false)
     {
@@ -293,8 +410,12 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
         _cache.ClearAll();
         lock (_trackLock)
         {
-            if (_activeTrack != null) _activeTrack.SavedInstToCache = false;
-            if (_preloadedTrack != null) _preloadedTrack.SavedInstToCache = false;
+            foreach (var t in new[] { _activeTrack, _preloadedTrack })
+            {
+                if (t == null) continue;
+                t.Kara.SavedToCache = false;
+                if (t.Inst != null) t.Inst.SavedToCache = false;
+            }
         }
         EmitStatus(force: true);
     }
@@ -321,10 +442,7 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
                     ? (_latestTidalTimeSec + (_playing ? (DateTime.UtcNow - _latestTidalTimeUtc).TotalSeconds : 0.0))
                     : 0.0;
                 double liveFrame = Math.Clamp((liveSec + _syncOffsetMs * 0.001) * TidalStreamFetcher.TargetSampleRate, 0.0, Math.Max(0, track.TotalFrames - 1));
-                int startChunk = track.StepFrames > 0
-                    ? Math.Clamp((int)(liveFrame / track.StepFrames), 0, Math.Max(0, track.ChunkState.Length - 1))
-                    : 0;
-                bool startInAi = _mode != "dsp" && startChunk < track.ChunkState.Length && track.ChunkState[startChunk] == 2;
+                bool startInAi = IsAiReadyAtFrame(track, liveFrame);
 
                 if (_wasapiOut != null && wasFadingOut)
                 {
@@ -343,9 +461,10 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
                     _handoffRampSec = 0.65f;
                     _wasInAiMode = startInAi;
                     _aiCrossfade = startInAi ? 1f : 0f;
+                    _instCrossfade = startInAi && track.Inst != null && track.Inst.IsReadyAt((int)liveFrame) ? 1f : 0f;
                     if (_playing)
                     {
-                        _smoothedVocalGain = 1.0f;
+                        ResetSmoothedGainsToUnity();
                         _vocalDuckFramesRemaining = 1.15f * _outputSampleRate;
                     }
                     EnsureOutputStarted();
@@ -396,14 +515,49 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
         EmitStatus(force: true);
     }
 
-    public void UpdateConfig(float? vocalGain, float? masterVolume, string? mode, bool? useGpu, int? syncOffsetMs, int? cacheMaxMb = null)
+    public void UpdateConfig(
+        float? vocalGain,
+        float? masterVolume,
+        string? mode,
+        bool? useGpu,
+        int? syncOffsetMs,
+        int? cacheMaxMb = null,
+        StemGains? stemGains = null,
+        bool? denoise = null)
     {
         bool modeChanged = false;
-        bool gpuChanged = false;
+        bool gainsChanged = false;
+        string? norm = string.IsNullOrWhiteSpace(mode) ? null : mode.Trim().ToLowerInvariant();
 
-        if (vocalGain.HasValue)
+        if (stemGains.HasValue)
         {
-            _targetVocalGain = Math.Clamp(vocalGain.Value, 0f, 1f);
+            var g = stemGains.Value.Clamped();
+            gainsChanged = g != CurrentGains;
+            _targetLeadGain = g.Lead;
+            _targetBackingGain = g.Backing;
+            _targetInstGain = g.Instrumental;
+        }
+        else if (vocalGain.HasValue || norm is "karaoke" or "instrumental")
+        {
+            // Legacy clients (plugin < stems): map { mode, vocalGain } onto the 3-stem mixer
+            float vg = Math.Clamp(vocalGain ?? _targetLeadGain, 0f, 1f);
+            var prev = CurrentGains;
+            _targetLeadGain = vg;
+            if (norm == "karaoke")
+            {
+                _targetBackingGain = 1f;
+                _targetInstGain = 1f;
+            }
+            else if (norm == "instrumental")
+            {
+                _targetBackingGain = vg;
+                _targetInstGain = 1f;
+            }
+            gainsChanged = prev != CurrentGains;
+        }
+
+        if (gainsChanged)
+        {
             lock (_audioCmdLock)
             {
                 _pendingCancelVocalDuck = true;
@@ -417,206 +571,42 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
         if (cacheMaxMb.HasValue)
             _cache.SetMaxSizeMb(cacheMaxMb.Value);
 
-        if (!string.IsNullOrWhiteSpace(mode))
+        if (norm != null)
         {
-            string norm = mode.Trim().ToLowerInvariant();
-            if (norm is "karaoke" or "instrumental" or "dsp" && norm != _mode)
+            string nextMode = norm == "dsp" ? "dsp" : (norm is "stems" or "karaoke" or "instrumental" ? "stems" : _mode);
+            if (nextMode != _mode)
             {
-                _mode = norm;
+                _mode = nextMode;
                 modeChanged = true;
             }
         }
 
-        if (useGpu.HasValue && useGpu.Value != _useGpu)
+        // Denoise changes the lane cache key, so lanes re-separate (or reload the matching cache) on their own
+        if (denoise.HasValue && denoise.Value != _denoise)
         {
-            _useGpu = useGpu.Value;
-            if (_enabled && _mode != "dsp") gpuChanged = true;
+            _denoise = denoise.Value;
+            gainsChanged = true; // wake the worker
         }
+
+        // GPU toggles are picked up lazily: each separator reloads on its next EnsureLoadedAsync(useGpu)
+        if (useGpu.HasValue)
+            _useGpu = useGpu.Value;
 
         if (syncOffsetMs.HasValue)
             _syncOffsetMs = Math.Clamp(syncOffsetMs.Value, -500, 500);
 
-        if (modeChanged || gpuChanged)
+        if (modeChanged || gainsChanged)
         {
-            _modeSwitchCts?.Cancel();
-            _modeSwitchCts?.Dispose();
-            _modeSwitchCts = null;
-
-            bool handled = false;
-            TrackBuffer? curActive;
-            lock (_trackLock) { curActive = _activeTrack; }
-
-            if (modeChanged && !gpuChanged && (_mode == "karaoke" || _mode == "instrumental") && curActive != null && ModelCatalog.IsModelInstalled(_mode))
+            if (modeChanged && _enabled && _wasapiOut != null)
             {
-                string hash8 = ModelCatalog.GetModelHash8(_mode);
-                short[]? cachedInst = _cache.TryLoadInstrumental(curActive.TrackId, _mode, hash8);
-                if (cachedInst != null && cachedInst.Length == curActive.OriginalPcm16.Length)
-                {
-                    byte[] filled = new byte[Math.Max(1, curActive.ChunkState.Length)];
-                    Array.Fill(filled, (byte)2);
-                    var swapped = new TrackBuffer
-                    {
-                        TrackId = curActive.TrackId,
-                        Title = curActive.Title,
-                        OriginalPcm16 = curActive.OriginalPcm16,
-                        InstrumentalPcm16 = cachedInst,
-                        ChunkFrames = curActive.ChunkFrames,
-                        StepFrames = curActive.StepFrames,
-                        ChunkState = filled,
-                        SeparatedForMode = _mode,
-                        FromCache = true,
-                        SavedInstToCache = true,
-                        ModelHash8 = hash8,
-                    };
-                    lock (_trackLock)
-                    {
-                        _activeTrack = swapped;
-                        if (_preloadedTrack != null)
-                        {
-                            short[]? preCachedInst = _cache.TryLoadInstrumental(_preloadedTrack.TrackId, _mode, hash8);
-                            if (preCachedInst != null && preCachedInst.Length == _preloadedTrack.OriginalPcm16.Length)
-                            {
-                                byte[] preFilled = new byte[Math.Max(1, _preloadedTrack.ChunkState.Length)];
-                                Array.Fill(preFilled, (byte)2);
-                                _preloadedTrack = new TrackBuffer
-                                {
-                                    TrackId = _preloadedTrack.TrackId,
-                                    Title = _preloadedTrack.Title,
-                                    OriginalPcm16 = _preloadedTrack.OriginalPcm16,
-                                    InstrumentalPcm16 = preCachedInst,
-                                    ChunkFrames = _preloadedTrack.ChunkFrames,
-                                    StepFrames = _preloadedTrack.StepFrames,
-                                    ChunkState = preFilled,
-                                    SeparatedForMode = _mode,
-                                    FromCache = true,
-                                    SavedInstToCache = true,
-                                    ModelHash8 = hash8,
-                                };
-                            }
-                            else
-                            {
-                                Array.Clear(_preloadedTrack.ChunkState, 0, _preloadedTrack.ChunkState.Length);
-                                _preloadedTrack.SeparatedForMode = _mode;
-                                _preloadedTrack.FromCache = false;
-                                _preloadedTrack.SavedInstToCache = false;
-                            }
-                        }
-                    }
-                    QueueHandoffFade(0.35f, 1f, 0.16f);
-                    Logger.Info($"Switched '{curActive.Title}' to mode '{_mode}' instantly from disk cache.");
-                    handled = true;
-                }
-                else if (_enabled && _wasapiOut != null)
-                {
-                    // Smooth uncached mode transition: keep current audio running while pre-separating the full track in background
-                    var switchCts = new CancellationTokenSource();
-                    _modeSwitchCts = switchCts;
-                    string targetMode = _mode;
-                    string targetTrackId = curActive.TrackId;
-                    _loadingTrackId = targetTrackId;
-                    _loadingSeparatedPct = 0;
-                    _ = Task.Run(() => SwitchModeUncachedAsync(curActive, targetMode, targetTrackId, switchCts.Token), switchCts.Token);
-                    handled = true;
-                }
-            }
-
-            if (!handled)
-            {
-                ResetCurrentTrackChunks();
+                // stems <-> dsp: lanes stay valid, just dip briefly to hide the path switch
+                QueueHandoffFade(0.35f, 1f, 0.16f);
             }
             WakeWorker();
         }
 
         UpdateState();
         EmitStatus(force: true);
-    }
-
-    private async Task SwitchModeUncachedAsync(TrackBuffer sourceTrack, string targetMode, string targetTrackId, CancellationToken ct)
-    {
-        try
-        {
-            if (!await _separator.EnsureLoadedAsync(targetMode, _useGpu, ct).ConfigureAwait(false))
-                return;
-            if (ct.IsCancellationRequested || _mode != targetMode || _activeTrack?.TrackId != targetTrackId)
-                return;
-
-            int chunkFrames = _separator.GetExactChunkFrames();
-            int stepFrames = Math.Max(1024, chunkFrames - 8820);
-            int numChunks = Math.Max(1, (int)Math.Ceiling(sourceTrack.TotalFrames / (double)stepFrames));
-            var staging = new TrackBuffer
-            {
-                TrackId = sourceTrack.TrackId,
-                Title = sourceTrack.Title,
-                OriginalPcm16 = sourceTrack.OriginalPcm16,
-                InstrumentalPcm16 = new short[sourceTrack.OriginalPcm16.Length],
-                ChunkFrames = chunkFrames,
-                StepFrames = stepFrames,
-                ChunkState = new byte[numChunks],
-                SeparatedForMode = targetMode,
-                ModelHash8 = _separator.LoadedModelHash8,
-            };
-
-            int curChunk = Math.Clamp((int)(Volatile.Read(ref _playFramePos) / stepFrames), 0, numChunks - 1);
-            for (int offset = 0; offset < numChunks; offset++)
-            {
-                if (ct.IsCancellationRequested || _mode != targetMode || _activeTrack?.TrackId != targetTrackId)
-                    return;
-                int targetIdx = (curChunk + offset) % numChunks;
-                if (staging.ChunkState[targetIdx] != 2)
-                {
-                    SeparateSingleChunk(staging, targetIdx);
-                }
-                int readyNow = 0;
-                for (int i = 0; i < numChunks; i++)
-                {
-                    if (staging.ChunkState[i] == 2) readyNow++;
-                }
-                _loadingSeparatedPct = (int)Math.Round(100.0 * readyNow / Math.Max(1, numChunks));
-                EmitStatus(force: false);
-                await Task.Delay(12, ct).ConfigureAwait(false);
-            }
-
-            if (ct.IsCancellationRequested || _mode != targetMode || _activeTrack?.TrackId != targetTrackId)
-                return;
-
-            staging.FromCache = true;
-            staging.SavedInstToCache = true;
-            _cache.SaveInstrumentalBackground(staging.TrackId, targetMode, staging.ModelHash8, staging.InstrumentalPcm16);
-
-            lock (_trackLock)
-            {
-                if (_activeTrack?.TrackId != targetTrackId || _mode != targetMode) return;
-                _activeTrack = staging;
-                if (_preloadedTrack != null)
-                {
-                    Array.Clear(_preloadedTrack.ChunkState, 0, _preloadedTrack.ChunkState.Length);
-                    _preloadedTrack.SeparatedForMode = targetMode;
-                    _preloadedTrack.FromCache = false;
-                    _preloadedTrack.SavedInstToCache = false;
-                }
-            }
-
-            _loadingTrackId = "";
-            _loadingSeparatedPct = 0;
-            QueueHandoffFade(0.30f, 1f, 0.28f);
-            WakeWorker();
-            UpdateState();
-            EmitStatus(force: true);
-        }
-        catch (OperationCanceledException)
-        {
-            if (_loadingTrackId == targetTrackId)
-            {
-                _loadingTrackId = "";
-                _loadingSeparatedPct = 0;
-            }
-        }
-        catch (Exception ex)
-        {
-            _loadingTrackId = "";
-            _loadingSeparatedPct = 0;
-            Logger.Warn($"Smooth mode switch fallback ({targetMode}): {ex.Message}");
-        }
     }
 
     public void HandleSeek(string? trackId, double targetTimeSec, bool playing)
@@ -712,10 +702,7 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
             Logger.Info($"[TRANSPORT] Resumed @ {curPos / TidalStreamFetcher.TargetSampleRate:F2}s (tidal={currentTimeSec:F2}s, drift={resumeDriftSec:F3}s)");
             if (Math.Abs(resumeDriftSec) > 0.04)
             {
-                int resChunk = track.StepFrames > 0
-                    ? Math.Clamp((int)(targetFrame / track.StepFrames), 0, Math.Max(0, track.ChunkState.Length - 1))
-                    : 0;
-                bool startInAi = _mode != "dsp" && resChunk < track.ChunkState.Length && track.ChunkState[resChunk] == 2;
+                bool startInAi = IsAiReadyAtFrame(track, targetFrame);
                 QueueAudioSeek(targetFrame, fadeIn: true, resetDsp: !startInAi, startInAi: startInAi);
             }
             _playing = true;
@@ -825,15 +812,12 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
             {
                 var candidate = _preloadedTrack;
                 _preloadedTrack = null;
-                bool fullyReady = _mode == "dsp" || candidate.FromCache || (candidate.SeparatedForMode == _mode && IsTrackFullySeparated(candidate));
+                bool fullyReady = _mode == "dsp" || IsTrackReadyForGains(candidate);
                 if (fullyReady)
                 {
                     promoted = candidate;
                     double promotedFrame = Math.Clamp((startTimeSec + _syncOffsetMs * 0.001) * TidalStreamFetcher.TargetSampleRate, 0.0, Math.Max(0, promoted.TotalFrames - 1));
-                    int promotedChunk = promoted.StepFrames > 0
-                        ? Math.Clamp((int)(promotedFrame / promoted.StepFrames), 0, Math.Max(0, promoted.ChunkState.Length - 1))
-                        : 0;
-                    bool startInAi = _mode != "dsp" && promotedChunk < promoted.ChunkState.Length && promoted.ChunkState[promotedChunk] == 2;
+                    bool startInAi = IsAiReadyAtFrame(promoted, promotedFrame);
 
                     _rateMultiplier = 1.0;
                     _filteredDriftSec = 0.0;
@@ -849,6 +833,7 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
                         _seekFadeGain = 0f;
                         _wasInAiMode = startInAi;
                         _aiCrossfade = startInAi ? 1f : 0f;
+                        _instCrossfade = startInAi && promoted.Inst != null && promoted.Inst.IsReadyAt((int)promotedFrame) ? 1f : 0f;
                         _dsp.Reset();
                         _activeTrack = promoted;
                     }
@@ -904,13 +889,11 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
         _loadingTrackId = trackId;
         _loadingSeparatedPct = 0;
         _lastError = null;
-        string currentMode = _mode;
-        string currentHash8 = (currentMode != "dsp" && ModelCatalog.IsModelInstalled(currentMode))
-            ? ModelCatalog.GetModelHash8(currentMode)
-            : "";
-        bool hasInstantStemCache = currentMode == "dsp"
+        bool hasInstantStemCache = _mode == "dsp"
             ? _cache.HasOriginal(trackId)
-            : (!string.IsNullOrEmpty(currentHash8) && _cache.HasOriginal(trackId) && _cache.HasInstrumental(trackId, currentMode, currentHash8));
+            : (_cache.HasOriginal(trackId) &&
+               HasCachedLane(trackId, KaraMode) &&
+               (!CurrentGains.NeedsInstrumentalStem || HasCachedLane(trackId, InstMode)));
 
         if (!hasInstantStemCache)
         {
@@ -968,128 +951,43 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
                 _cache.SaveOriginalBackground(trackId, origPcm16);
             }
 
-            string desiredMode = _mode;
-            int chunkFrames = _separator.IsLoaded ? _separator.GetExactChunkFrames() : 261120;
-            int stepFrames = Math.Max(1024, chunkFrames - 8820);
+            bool stems = _mode != "dsp";
             int totalFrames = origPcm16.Length / 2;
-            int numChunks = Math.Max(1, (int)Math.Ceiling(totalFrames / (double)stepFrames));
+            var (karaChunk, karaStep) = LayoutFor(_karaSep);
+            var (instChunk, instStep) = LayoutFor(_instSep);
 
-            TrackBuffer track;
-            string modelHash8 = (desiredMode != "dsp" && ModelCatalog.IsModelInstalled(desiredMode))
-                ? ModelCatalog.GetModelHash8(desiredMode)
-                : "";
-            short[]? cachedInst = !string.IsNullOrEmpty(modelHash8)
-                ? _cache.TryLoadInstrumental(trackId, desiredMode, modelHash8)
-                : null;
+            StemLane? partialKara = preloadedPartial?.Kara is { } pk && pk.Pcm16.Length == origPcm16.Length ? pk : null;
+            StemLane? partialInst = preloadedPartial?.Inst is { } pi && pi.Pcm16.Length == origPcm16.Length ? pi : null;
 
-            if (cachedInst != null && cachedInst.Length == origPcm16.Length)
+            StemLane kara = (partialKara?.IsFullySeparated == true ? partialKara : null)
+                ?? TryLoadCachedLane(trackId, KaraMode, origPcm16, karaChunk, karaStep)
+                ?? partialKara
+                ?? StemLane.CreateEmpty(KaraMode, origPcm16.Length, karaChunk, karaStep, totalFrames, "");
+            StemLane? inst = (partialInst?.IsFullySeparated == true ? partialInst : null)
+                ?? TryLoadCachedLane(trackId, InstMode, origPcm16, instChunk, instStep)
+                ?? partialInst;
+
+            if (kara.FromCache) Logger.Info($"Cache HIT karaoke stem '{title}' (#{kara.ModelHash8}) -> instant AI ready!");
+            if (inst?.FromCache == true) Logger.Info($"Cache HIT instrumental stem '{title}' (#{inst.ModelHash8}).");
+
+            var track = new TrackBuffer
             {
-                byte[] allReady = new byte[numChunks];
-                Array.Fill(allReady, (byte)2);
-                track = new TrackBuffer
-                {
-                    TrackId = trackId,
-                    Title = title,
-                    OriginalPcm16 = origPcm16,
-                    InstrumentalPcm16 = cachedInst,
-                    ChunkFrames = chunkFrames,
-                    StepFrames = stepFrames,
-                    ChunkState = allReady,
-                    SeparatedForMode = desiredMode,
-                    FromCache = true,
-                    SavedInstToCache = true,
-                    ModelHash8 = modelHash8,
-                };
-                Logger.Info($"Cache HIT instrumental '{title}' ({desiredMode}/#{modelHash8}) -> instant AI ready!");
-            }
-            else
+                TrackId = trackId,
+                Title = title,
+                OriginalPcm16 = origPcm16,
+                Kara = kara,
+                Inst = inst,
+                InstRequested = (preloadedPartial?.InstRequested ?? false) || (stems && CurrentGains.NeedsInstrumentalStem),
+            };
+
+            // Pre-separate the ENTIRE track in background while TIDALPlayer plays cleanly so karaoke-engine
+            // never runs heavy GPU inference on the first seconds of output audio.
+            if (!isPreload && _enabled && stems)
             {
-                if (preloadedPartial != null &&
-                    preloadedPartial.SeparatedForMode == desiredMode &&
-                    preloadedPartial.InstrumentalPcm16.Length == origPcm16.Length &&
-                    preloadedPartial.ChunkState.Length == numChunks)
+                bool karaOk = await PreSeparateLaneAsync(track, KaraMode, startTimeSec, ct);
+                if (karaOk && track.InstRequested)
                 {
-                    track = preloadedPartial;
-                }
-                else
-                {
-                    track = new TrackBuffer
-                    {
-                        TrackId = trackId,
-                        Title = title,
-                        OriginalPcm16 = origPcm16,
-                        InstrumentalPcm16 = new short[origPcm16.Length],
-                        ChunkFrames = chunkFrames,
-                        StepFrames = stepFrames,
-                        ChunkState = new byte[numChunks],
-                        SeparatedForMode = desiredMode,
-                        ModelHash8 = modelHash8,
-                    };
-                }
-
-                // Pre-separate the ENTIRE track in background while TIDALPlayer plays cleanly so karaoke-engine NEVER runs heavy GPU inference while outputting audio!
-                if (!isPreload && _enabled && desiredMode != "dsp")
-                {
-                    if (!ModelCatalog.IsModelInstalled(desiredMode))
-                    {
-                        await StartModelDownloadAsync(desiredMode);
-                    }
-                }
-
-                if (!isPreload && _enabled && desiredMode != "dsp" && ModelCatalog.IsModelInstalled(desiredMode))
-                {
-                    if (await _separator.EnsureLoadedAsync(desiredMode, _useGpu, ct))
-                    {
-                        chunkFrames = _separator.GetExactChunkFrames();
-                        stepFrames = Math.Max(1024, chunkFrames - 8820);
-                        EnsureChunkLayout(track, chunkFrames, stepFrames, desiredMode, _separator.LoadedModelHash8);
-
-                        var sepSw = Stopwatch.StartNew();
-                        int totalChunks = track.ChunkState.Length;
-                        while (true)
-                        {
-                            ct.ThrowIfCancellationRequested();
-                            double curTidalSec = string.Equals(_latestTidalTrackId, trackId, StringComparison.Ordinal)
-                                ? (_latestTidalTimeSec + (_playing ? (DateTime.UtcNow - _latestTidalTimeUtc).TotalSeconds : 0.0))
-                                : startTimeSec;
-                            double curFrame = Math.Max(0.0, curTidalSec * TidalStreamFetcher.TargetSampleRate);
-                            int liveChunkIdx = Math.Clamp((int)(curFrame / stepFrames), 0, Math.Max(0, totalChunks - 1));
-
-                            int nextMissing = -1;
-                            for (int offset = 0; offset < totalChunks; offset++)
-                            {
-                                int candidate = (liveChunkIdx + offset) % totalChunks;
-                                if (track.ChunkState[candidate] != 2)
-                                {
-                                    nextMissing = candidate;
-                                    break;
-                                }
-                            }
-
-                            if (nextMissing < 0)
-                            {
-                                break; // 100% of track is separated!
-                            }
-
-                            SeparateSingleChunk(track, nextMissing);
-                            int readyNow = 0;
-                            for (int i = 0; i < totalChunks; i++)
-                            {
-                                if (track.ChunkState[i] == 2) readyNow++;
-                            }
-                            _loadingSeparatedPct = (int)Math.Round(100.0 * readyNow / Math.Max(1, totalChunks));
-                            EmitStatus(force: false);
-
-                            // Yield a 10ms breather between chunks so Windows DWM/Tidal audio thread never experiences GPU scheduling jitter
-                            await Task.Delay(10, ct).ConfigureAwait(false);
-                        }
-
-                        sepSw.Stop();
-                        track.FromCache = true;
-                        track.SavedInstToCache = true;
-                        _cache.SaveInstrumentalBackground(trackId, desiredMode, _separator.LoadedModelHash8, track.InstrumentalPcm16);
-                        Logger.Info($"Prepared 100% of '{title}' ({totalChunks} chunks in {sepSw.Elapsed.TotalSeconds:F2}s) -> handing off with smooth fade!");
-                    }
+                    await PreSeparateLaneAsync(track, InstMode, startTimeSec, ct);
                 }
             }
 
@@ -1108,10 +1006,8 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
                 : startTimeSec;
 
             double startFrameClamped = Math.Clamp((finalStartSec + _syncOffsetMs * 0.001) * TidalStreamFetcher.TargetSampleRate, 0.0, Math.Max(0, track.TotalFrames - 1));
-            int startChunk = track.StepFrames > 0
-                ? Math.Clamp((int)(startFrameClamped / track.StepFrames), 0, Math.Max(0, track.ChunkState.Length - 1))
-                : 0;
-            bool startInAi = desiredMode != "dsp" && startChunk < track.ChunkState.Length && track.ChunkState[startChunk] == 2;
+            bool startInAi = IsAiReadyAtFrame(track, startFrameClamped);
+            bool startInstReady = startInAi && track.Inst != null && track.Inst.IsReadyAt((int)startFrameClamped);
             bool needGradualCrossfade = (!track.FromCache || !_muter.IsMuted) && _playing && _enabled;
             float fadeSec = needGradualCrossfade ? 0.65f : 0.06f;
 
@@ -1135,11 +1031,12 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
                     _handoffRampSec = fadeSec;
                     if (needGradualCrossfade)
                     {
-                        _smoothedVocalGain = 1.0f;
+                        ResetSmoothedGainsToUnity();
                         _vocalDuckFramesRemaining = 1.15f * _outputSampleRate;
                     }
                     _wasInAiMode = startInAi;
                     _aiCrossfade = startInAi ? 1f : 0f;
+                    _instCrossfade = startInstReady ? 1f : 0f;
                     _dsp.Reset();
                     _activeTrack = track;
                 }
@@ -1180,6 +1077,75 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
         }
     }
 
+    /// <summary>
+    /// Separates every chunk of one lane (playhead-outward) before the track is handed to the audio thread.
+    /// Returns false when the model is unavailable or keeps failing.
+    /// </summary>
+    private async Task<bool> PreSeparateLaneAsync(TrackBuffer track, string laneMode, double startTimeSec, CancellationToken ct)
+    {
+        var sep = SeparatorFor(laneMode);
+        if (!ModelCatalog.IsModelInstalled(laneMode))
+        {
+            await StartModelDownloadAsync(laneMode);
+        }
+        if (!ModelCatalog.IsModelInstalled(laneMode)) return false;
+        if (!await sep.EnsureLoadedAsync(laneMode, _useGpu, ct, _denoise).ConfigureAwait(false)) return false;
+
+        var (chunkFrames, stepFrames) = LayoutFor(sep);
+        string hash8 = LaneHash(sep.LoadedModelHash8);
+        StemLane lane;
+        lock (_trackLock)
+        {
+            lane = laneMode == InstMode ? GetOrCreateInstLane(track, chunkFrames, stepFrames, hash8) : track.Kara;
+            EnsureLaneLayout(lane, track.TotalFrames, chunkFrames, stepFrames, hash8);
+        }
+        if (lane.IsFullySeparated)
+        {
+            SaveLaneIfComplete(track, lane);
+            return true;
+        }
+
+        short[] scratch = Array.Empty<short>();
+        int failures = 0;
+        var sepSw = Stopwatch.StartNew();
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            double curTidalSec = string.Equals(_latestTidalTrackId, track.TrackId, StringComparison.Ordinal)
+                ? (_latestTidalTimeSec + (_playing ? (DateTime.UtcNow - _latestTidalTimeUtc).TotalSeconds : 0.0))
+                : startTimeSec;
+            int liveChunk = Math.Clamp((int)(Math.Max(0.0, curTidalSec) * TidalStreamFetcher.TargetSampleRate / Math.Max(1, lane.StepFrames)), 0, Math.Max(0, lane.ChunkState.Length - 1));
+
+            int idx;
+            lock (_trackLock)
+            {
+                idx = ClaimNextChunk(track, lane, liveChunk);
+            }
+            if (idx < 0)
+            {
+                if (lane.IsFullySeparated) break;
+                return false; // remaining chunks are blocked (e.g. Kara lane incomplete)
+            }
+
+            if (!SeparateLaneChunk(sep, track, lane, idx, ref scratch) && ++failures > 3)
+            {
+                return false;
+            }
+
+            _loadingSeparatedPct = CombinedReadyPct(track);
+            EmitStatus(force: false);
+
+            // Yield a 10ms breather between chunks so Windows DWM/Tidal audio thread never experiences GPU scheduling jitter
+            await Task.Delay(10, ct).ConfigureAwait(false);
+        }
+
+        sepSw.Stop();
+        lane.FromCache = true;
+        SaveLaneIfComplete(track, lane);
+        Logger.Info($"Prepared 100% of '{track.Title}' [{laneMode}] ({lane.ChunkState.Length} chunks in {sepSw.Elapsed.TotalSeconds:F2}s).");
+        return true;
+    }
+
     public async Task StartModelDownloadAsync(string mode)
     {
         if (!await _downloadLock.WaitAsync(0)) return;
@@ -1193,7 +1159,6 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
             }, _shutdownCts.Token);
 
             _downloadProgress = -1f;
-            ResetCurrentTrackChunks();
             WakeWorker();
             UpdateState();
             EmitStatus(force: true);
@@ -1211,73 +1176,196 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
         }
     }
 
-    private void SeparateSingleChunk(TrackBuffer track, int chunkIdx)
+    private OnnxStemSeparator SeparatorFor(string laneMode) => laneMode == InstMode ? _instSep : _karaSep;
+
+    /// <summary>Lane/cache identity: model hash plus a "dn" suffix for denoised output, so noisy and denoised stems never mix.</summary>
+    private string LaneHash(string modelHash8)
+        => string.IsNullOrEmpty(modelHash8) || modelHash8 == "none" || !_denoise ? modelHash8 : modelHash8 + "dn";
+
+    private static (int ChunkFrames, int StepFrames) LayoutFor(OnnxStemSeparator sep)
     {
-        int chunkFrames = track.ChunkFrames;
-        int startFrame = chunkIdx * track.StepFrames;
-        int validFrames = Math.Min(chunkFrames, Math.Max(0, track.TotalFrames - startFrame));
-        if (validFrames <= 0)
+        int chunkFrames = sep.IsLoaded ? sep.GetExactChunkFrames() : 261120;
+        return (chunkFrames, Math.Max(1024, chunkFrames - 8820));
+    }
+
+    private bool HasCachedLane(string trackId, string laneMode)
+    {
+        if (!ModelCatalog.IsModelInstalled(laneMode)) return false;
+        string hash8 = ModelCatalog.GetModelHash8(laneMode);
+        return hash8 != "none" && _cache.HasInstrumental(trackId, laneMode, LaneHash(hash8));
+    }
+
+    private StemLane? TryLoadCachedLane(string trackId, string laneMode, short[] orig, int chunkFrames, int stepFrames)
+    {
+        if (!ModelCatalog.IsModelInstalled(laneMode)) return null;
+        string hash8 = ModelCatalog.GetModelHash8(laneMode);
+        if (hash8 == "none") return null;
+        hash8 = LaneHash(hash8);
+        short[]? pcm = _cache.TryLoadInstrumental(trackId, laneMode, hash8);
+        if (pcm == null || pcm.Length != orig.Length) return null;
+        return StemLane.CreateCached(laneMode, pcm, chunkFrames, stepFrames, orig.Length / 2, hash8);
+    }
+
+    /// <summary>Kara lane complete and, when the current gains (or an earlier request) need it, the Inst lane complete too.</summary>
+    private bool IsTrackReadyForGains(TrackBuffer track)
+        => track.Kara.IsFullySeparated &&
+           (!(track.InstRequested || CurrentGains.NeedsInstrumentalStem) || (track.Inst?.IsFullySeparated ?? false));
+
+    private static int CombinedReadyPct(TrackBuffer track)
+        => track.InstRequested
+            ? (track.Kara.ReadyPct + (track.Inst?.ReadyPct ?? 0)) / 2
+            : track.Kara.ReadyPct;
+
+    // Must hold _trackLock
+    private static StemLane GetOrCreateInstLane(TrackBuffer track, int chunkFrames, int stepFrames, string hash8)
+    {
+        track.Inst ??= StemLane.CreateEmpty(InstMode, track.OriginalPcm16.Length, chunkFrames, stepFrames, track.TotalFrames, hash8);
+        return track.Inst;
+    }
+
+    // Must hold _trackLock
+    private static void EnsureLaneLayout(StemLane lane, int totalFrames, int chunkFrames, int stepFrames, string modelHash8)
+    {
+        if (lane.FromCache && lane.IsFullySeparated &&
+            (string.IsNullOrEmpty(lane.ModelHash8) || string.IsNullOrEmpty(modelHash8) || lane.ModelHash8 == modelHash8))
         {
-            track.ChunkState[chunkIdx] = 2;
             return;
         }
 
-        int overlapFrames = Math.Min(8820, validFrames);
-        bool blendLeftEdge = chunkIdx > 0 && track.ChunkState[chunkIdx - 1] == 2 && overlapFrames > 0;
-        short[]? savedLeftOverlap = null;
-        if (blendLeftEdge)
+        int expectedChunks = Math.Max(1, (int)Math.Ceiling(totalFrames / (double)stepFrames));
+        bool hashChanged = !string.IsNullOrEmpty(lane.ModelHash8) && !string.IsNullOrEmpty(modelHash8) && lane.ModelHash8 != modelHash8;
+        if (lane.ChunkFrames != chunkFrames ||
+            lane.StepFrames != stepFrames ||
+            lane.ChunkState.Length != expectedChunks ||
+            hashChanged)
         {
-            savedLeftOverlap = new short[overlapFrames * 2];
-            Array.Copy(track.InstrumentalPcm16, startFrame * 2, savedLeftOverlap, 0, savedLeftOverlap.Length);
+            lane.ChunkFrames = chunkFrames;
+            lane.StepFrames = stepFrames;
+            lane.ChunkState = new byte[expectedChunks];
+            lane.FromCache = false;
+            lane.SavedToCache = false;
+            lane.ModelHash8 = modelHash8;
+        }
+        else if (string.IsNullOrEmpty(lane.ModelHash8))
+        {
+            lane.ModelHash8 = modelHash8;
+        }
+    }
+
+    /// <summary>
+    /// Claims (marks 1) the next pending chunk searching outward from <paramref name="startChunk"/>.
+    /// Inst chunks are only claimed once the Kara lane covers the same span, so Backing = K - I is never half-baked.
+    /// Must hold _trackLock.
+    /// </summary>
+    private static int ClaimNextChunk(TrackBuffer track, StemLane lane, int startChunk)
+    {
+        byte[] st = lane.ChunkState;
+        int n = st.Length;
+        bool gateOnKara = !ReferenceEquals(lane, track.Kara);
+        for (int offset = 0; offset < n; offset++)
+        {
+            int c = (startChunk + offset) % n;
+            if (st[c] != 0) continue;
+            if (gateOnKara)
+            {
+                int s = c * lane.StepFrames;
+                int e = Math.Max(s, Math.Min(track.TotalFrames - 1, s + lane.ChunkFrames - 1));
+                if (!track.Kara.IsReadyAt(s) || !track.Kara.IsReadyAt(e)) continue;
+            }
+            st[c] = 1;
+            return c;
+        }
+        return -1;
+    }
+
+    /// <summary>Runs one claimed chunk through the lane's model and crossfades it into the previous chunk's overlap tail.</summary>
+    private bool SeparateLaneChunk(OnnxStemSeparator sep, TrackBuffer track, StemLane lane, int chunkIdx, ref short[] scratch)
+    {
+        byte[] states = lane.ChunkState; // captured: a layout reset swaps the array and orphans this result
+        bool denoise = _denoise;
+        if (denoise != lane.ModelHash8.EndsWith("dn", StringComparison.Ordinal) && !string.IsNullOrEmpty(lane.ModelHash8))
+        {
+            states[chunkIdx] = 0; // denoise toggled since the layout was set; next EnsureLaneLayout resets the lane
+            return false;
+        }
+        int chunkFrames = lane.ChunkFrames;
+        int startFrame = chunkIdx * lane.StepFrames;
+        int validFrames = Math.Min(chunkFrames, Math.Max(0, track.TotalFrames - startFrame));
+        if (validFrames <= 0)
+        {
+            states[chunkIdx] = 2;
+            return true;
+        }
+        if (scratch.Length < chunkFrames * 2)
+        {
+            scratch = new short[chunkFrames * 2];
         }
 
-        track.ChunkState[chunkIdx] = 1;
         var sw = Stopwatch.StartNew();
-        bool ok = _separator.SeparateChunk(
+        bool ok = sep.SeparateChunk(
             track.OriginalPcm16.AsSpan(startFrame * 2, validFrames * 2),
             validFrames,
-            track.InstrumentalPcm16.AsSpan(startFrame * 2, validFrames * 2)
+            scratch.AsSpan(0, validFrames * 2),
+            denoise
         );
         sw.Stop();
         _lastChunkMs = sw.Elapsed.TotalMilliseconds;
 
-        if (ok && blendLeftEdge && savedLeftOverlap != null)
+        if (!ReferenceEquals(states, lane.ChunkState)) return false;
+        if (!ok)
         {
-            short[] instDest = track.InstrumentalPcm16;
+            states[chunkIdx] = 0;
+            return false;
+        }
+
+        int overlapFrames = Math.Min(8820, validFrames);
+        bool blendLeftEdge = chunkIdx > 0 && states[chunkIdx - 1] == 2 && overlapFrames > 0;
+        short[] dest = lane.Pcm16;
+        if (blendLeftEdge)
+        {
             for (int f = 0; f < overlapFrames; f++)
             {
                 float alpha = f / (float)overlapFrames;
                 float inv = 1f - alpha;
                 int idx = (startFrame + f) * 2;
-                instDest[idx] = (short)Math.Clamp((int)MathF.Round(savedLeftOverlap[f * 2] * inv + instDest[idx] * alpha), -32768, 32767);
-                instDest[idx + 1] = (short)Math.Clamp((int)MathF.Round(savedLeftOverlap[f * 2 + 1] * inv + instDest[idx + 1] * alpha), -32768, 32767);
+                dest[idx] = (short)Math.Clamp((int)MathF.Round(dest[idx] * inv + scratch[f * 2] * alpha), -32768, 32767);
+                dest[idx + 1] = (short)Math.Clamp((int)MathF.Round(dest[idx + 1] * inv + scratch[f * 2 + 1] * alpha), -32768, 32767);
             }
+            Array.Copy(scratch, overlapFrames * 2, dest, (startFrame + overlapFrames) * 2, (validFrames - overlapFrames) * 2);
+        }
+        else
+        {
+            Array.Copy(scratch, 0, dest, startFrame * 2, validFrames * 2);
         }
 
-        track.ChunkState[chunkIdx] = ok ? (byte)2 : (byte)0;
+        states[chunkIdx] = 2;
+        return true;
     }
 
-    private void ResetCurrentTrackChunks()
+    private void SaveLaneIfComplete(TrackBuffer track, StemLane lane)
     {
-        lock (_trackLock)
+        if (lane.SavedToCache || !lane.IsFullySeparated) return;
+        lane.SavedToCache = true;
+        string hash8 = string.IsNullOrEmpty(lane.ModelHash8) ? LaneHash(SeparatorFor(lane.Mode).LoadedModelHash8) : lane.ModelHash8;
+        _cache.SaveInstrumentalBackground(track.TrackId, lane.Mode, hash8, lane.Pcm16);
+    }
+
+    /// <summary>Loads the lane's ONNX model; kicks off a background download (30 s backoff) when it is missing.</summary>
+    private bool EnsureSeparatorReady(OnnxStemSeparator sep, string laneMode, CancellationToken ct)
+    {
+        if (ModelCatalog.IsModelInstalled(laneMode))
         {
-            if (_activeTrack != null)
-            {
-                Array.Clear(_activeTrack.ChunkState, 0, _activeTrack.ChunkState.Length);
-                _activeTrack.SeparatedForMode = _mode;
-                _activeTrack.FromCache = false;
-                _activeTrack.SavedInstToCache = false;
-                _activeTrack.ModelHash8 = "";
-            }
-            if (_preloadedTrack != null)
-            {
-                Array.Clear(_preloadedTrack.ChunkState, 0, _preloadedTrack.ChunkState.Length);
-                _preloadedTrack.SeparatedForMode = _mode;
-                _preloadedTrack.FromCache = false;
-                _preloadedTrack.SavedInstToCache = false;
-                _preloadedTrack.ModelHash8 = "";
-            }
+            return sep.EnsureLoadedAsync(laneMode, _useGpu, ct, _denoise).GetAwaiter().GetResult();
         }
+
+        lock (_lastDownloadAttemptUtc)
+        {
+            if (_lastDownloadAttemptUtc.TryGetValue(laneMode, out var last) && (DateTime.UtcNow - last).TotalSeconds < 30)
+                return false;
+            _lastDownloadAttemptUtc[laneMode] = DateTime.UtcNow;
+        }
+        _ = StartModelDownloadAsync(laneMode);
+        return false;
     }
 
     private void SeparationWorkerThreadMain()
@@ -1289,9 +1377,10 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
         {
             try
             {
-                if (!_enabled && _separator.IsLoaded && (DateTime.UtcNow - _lastDisabledUtc).TotalSeconds > 600)
+                if (!_enabled && (_karaSep.IsLoaded || _instSep.IsLoaded) && (DateTime.UtcNow - _lastDisabledUtc).TotalSeconds > 600)
                 {
-                    _separator.Unload();
+                    if (_karaSep.IsLoaded) _karaSep.Unload();
+                    if (_instSep.IsLoaded) _instSep.Unload();
                     EmitStatus(force: true);
                 }
 
@@ -1301,180 +1390,99 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
                     continue;
                 }
 
-                string desiredMode = _mode;
-                bool desiredGpu = _useGpu;
-
-                // If active track came from disk cache and is already 100%, only load ONNX if we need to pre-separate _preloadedTrack
+                bool needInst = CurrentGains.NeedsInstrumentalStem;
                 TrackBuffer? activeSnap;
                 TrackBuffer? preloadSnap;
                 lock (_trackLock)
                 {
                     activeSnap = _activeTrack;
                     preloadSnap = _preloadedTrack;
-                }
-
-                bool activeNeedsWork = activeSnap != null && NeedsSeparation(activeSnap, desiredMode);
-                bool preloadNeedsWork = preloadSnap != null && NeedsSeparation(preloadSnap, desiredMode);
-
-                if (!activeNeedsWork && !preloadNeedsWork)
-                {
-                    UpdateState();
-                    _workerWake.Wait(600, ct);
-                    continue;
-                }
-
-                if (!_separator.EnsureLoadedAsync(desiredMode, desiredGpu, ct).GetAwaiter().GetResult())
-                {
-                    if (!ModelCatalog.IsModelInstalled(desiredMode))
+                    if (needInst)
                     {
-                        StartModelDownloadAsync(desiredMode).GetAwaiter().GetResult();
+                        // Lazy second pass: once a track needs Inst_HQ_3 it is completed and cached
+                        if (activeSnap != null) activeSnap.InstRequested = true;
+                        if (preloadSnap != null) preloadSnap.InstRequested = true;
                     }
-                    if (!_separator.EnsureLoadedAsync(desiredMode, desiredGpu, ct).GetAwaiter().GetResult())
+                }
+
+                bool didWork = false;
+                bool blocked = false;
+                bool workedOnActive = false;
+
+                // Priority: active Kara -> active Inst -> preload Kara -> preload Inst
+                var plan = new (TrackBuffer? Track, string LaneMode, bool IsActive)[]
+                {
+                    (activeSnap, KaraMode, true),
+                    (activeSnap, InstMode, true),
+                    (preloadSnap, KaraMode, false),
+                    (preloadSnap, InstMode, false),
+                };
+
+                foreach (var (track, laneMode, isActive) in plan)
+                {
+                    if (track == null) continue;
+                    bool isInst = laneMode == InstMode;
+                    if (isInst && (!track.InstRequested || Array.IndexOf(track.Kara.ChunkState, (byte)2) < 0)) continue;
+
+                    StemLane? existing = isInst ? track.Inst : track.Kara;
+                    if (existing != null && existing.IsFullySeparated)
                     {
-                        UpdateState();
-                        _workerWake.Wait(1500, ct);
+                        SaveLaneIfComplete(track, existing);
                         continue;
                     }
-                }
 
-                TrackBuffer? targetTrack = null;
-                int targetChunkIdx = -1;
-                bool workingOnPreload = false;
-                int lookaheadReady = 0;
-                int chunkFrames = _separator.GetExactChunkFrames();
-                int stepFrames = Math.Max(1024, chunkFrames - 8820);
-                string loadedHash8 = _separator.LoadedModelHash8;
-
-                lock (_trackLock)
-                {
-                    if (_activeTrack != null)
+                    var sep = SeparatorFor(laneMode);
+                    if (!EnsureSeparatorReady(sep, laneMode, ct))
                     {
-                        EnsureChunkLayout(_activeTrack, chunkFrames, stepFrames, desiredMode, loadedHash8);
-                        int totalChunks = _activeTrack.ChunkState.Length;
-                        int curChunk = totalChunks > 0
-                            ? Math.Clamp((int)(Volatile.Read(ref _playFramePos) / stepFrames), 0, totalChunks - 1)
+                        blocked = true;
+                        continue;
+                    }
+
+                    var (chunkFrames, stepFrames) = LayoutFor(sep);
+                    string hash8 = LaneHash(sep.LoadedModelHash8);
+                    StemLane lane;
+                    int chunkIdx;
+                    lock (_trackLock)
+                    {
+                        lane = isInst ? GetOrCreateInstLane(track, chunkFrames, stepFrames, hash8) : track.Kara;
+                        EnsureLaneLayout(lane, track.TotalFrames, chunkFrames, stepFrames, hash8);
+                        int startChunk = isActive && lane.ChunkState.Length > 0
+                            ? Math.Clamp((int)(Volatile.Read(ref _playFramePos) / Math.Max(1, lane.StepFrames)), 0, lane.ChunkState.Length - 1)
                             : 0;
-
-                        for (int offset = 0; offset < totalChunks; offset++)
-                        {
-                            int candidate = (curChunk + offset) % totalChunks;
-                            byte st = _activeTrack.ChunkState[candidate];
-                            if (st == 2 && offset == lookaheadReady) lookaheadReady++;
-                            if (st == 0)
-                            {
-                                targetTrack = _activeTrack;
-                                targetChunkIdx = candidate;
-                                targetTrack.ChunkState[candidate] = 1;
-                                break;
-                            }
-                        }
-
-                        if (targetTrack == null && IsTrackFullySeparated(_activeTrack) && !_activeTrack.SavedInstToCache && desiredMode != "dsp")
-                        {
-                            _activeTrack.SavedInstToCache = true;
-                            _cache.SaveInstrumentalBackground(_activeTrack.TrackId, desiredMode, loadedHash8, _activeTrack.InstrumentalPcm16);
-                        }
+                        chunkIdx = ClaimNextChunk(track, lane, startChunk);
                     }
 
-                    if (targetTrack == null && _preloadedTrack != null)
+                    if (chunkIdx < 0)
                     {
-                        EnsureChunkLayout(_preloadedTrack, chunkFrames, stepFrames, desiredMode, loadedHash8);
-                        int preChunks = _preloadedTrack.ChunkState.Length;
-                        for (int c = 0; c < preChunks; c++)
-                        {
-                            if (_preloadedTrack.ChunkState[c] == 0)
-                            {
-                                targetTrack = _preloadedTrack;
-                                targetChunkIdx = c;
-                                targetTrack.ChunkState[c] = 1;
-                                workingOnPreload = true;
-                                break;
-                            }
-                        }
-
-                        if (targetTrack == null && IsTrackFullySeparated(_preloadedTrack) && !_preloadedTrack.SavedInstToCache && desiredMode != "dsp")
-                        {
-                            _preloadedTrack.SavedInstToCache = true;
-                            _cache.SaveInstrumentalBackground(_preloadedTrack.TrackId, desiredMode, loadedHash8, _preloadedTrack.InstrumentalPcm16);
-                        }
+                        SaveLaneIfComplete(track, lane);
+                        continue;
                     }
-                }
 
-                if (targetTrack == null || targetChunkIdx < 0)
-                {
-                    UpdateState();
-                    EmitStatus(force: false);
-                    _workerWake.Wait(600, ct);
-                    continue;
-                }
-
-                int startFrame = targetChunkIdx * targetTrack.StepFrames;
-                int validFrames = Math.Min(chunkFrames, Math.Max(0, targetTrack.TotalFrames - startFrame));
-                if (chunkOutScratch.Length < chunkFrames * 2)
-                {
-                    chunkOutScratch = new short[chunkFrames * 2];
-                }
-
-                var sw = Stopwatch.StartNew();
-                bool ok = _separator.SeparateChunk(
-                    targetTrack.OriginalPcm16.AsSpan(startFrame * 2, validFrames * 2),
-                    validFrames,
-                    chunkOutScratch.AsSpan(0, validFrames * 2)
-                );
-                sw.Stop();
-                _lastChunkMs = sw.Elapsed.TotalMilliseconds;
-
-                if (ok)
-                {
-                    int overlapFrames = Math.Min(8820, validFrames);
-                    bool blendLeftEdge = targetChunkIdx > 0 && targetTrack.ChunkState[targetChunkIdx - 1] == 2;
-                    short[] instDest = targetTrack.InstrumentalPcm16;
-
-                    if (blendLeftEdge && overlapFrames > 0)
+                    if (SeparateLaneChunk(sep, track, lane, chunkIdx, ref chunkOutScratch))
                     {
-                        for (int f = 0; f < overlapFrames; f++)
-                        {
-                            float alpha = f / (float)overlapFrames;
-                            float inv = 1f - alpha;
-                            int idx = (startFrame + f) * 2;
-                            instDest[idx] = (short)Math.Clamp((int)MathF.Round(instDest[idx] * inv + chunkOutScratch[f * 2] * alpha), -32768, 32767);
-                            instDest[idx + 1] = (short)Math.Clamp((int)MathF.Round(instDest[idx + 1] * inv + chunkOutScratch[f * 2 + 1] * alpha), -32768, 32767);
-                        }
-                        Array.Copy(chunkOutScratch, overlapFrames * 2, instDest, (startFrame + overlapFrames) * 2, (validFrames - overlapFrames) * 2);
+                        SaveLaneIfComplete(track, lane);
                     }
-                    else
-                    {
-                        Array.Copy(chunkOutScratch, 0, instDest, startFrame * 2, validFrames * 2);
-                    }
-
-                    targetTrack.ChunkState[targetChunkIdx] = 2;
-
-                    if (IsTrackFullySeparated(targetTrack) && !targetTrack.SavedInstToCache && desiredMode != "dsp")
-                    {
-                        targetTrack.SavedInstToCache = true;
-                        _cache.SaveInstrumentalBackground(targetTrack.TrackId, desiredMode, loadedHash8, targetTrack.InstrumentalPcm16);
-                    }
-                }
-                else
-                {
-                    targetTrack.ChunkState[targetChunkIdx] = 0;
+                    didWork = true;
+                    workedOnActive = isActive;
+                    break;
                 }
 
                 string prevState = _state;
                 UpdateState();
+
+                if (!didWork)
+                {
+                    EmitStatus(force: false);
+                    _workerWake.Wait(blocked ? 1500 : 600, ct);
+                    continue;
+                }
+
                 var snap = GetSnapshot();
-                bool important = _state != prevState || snap.SeparatedPct == 100;
+                bool important = _state != prevState || snap.SeparatedPct == 100 || snap.InstSeparatedPct == 100;
                 EmitStatus(force: important);
 
-                 // Adaptive pacing: yield a generous 35ms slice between background chunks so active WASAPI audio never stutters
-                if (workingOnPreload)
-                {
-                    ct.WaitHandle.WaitOne(40);
-                }
-                else
-                {
-                    ct.WaitHandle.WaitOne(20);
-                }
+                // Adaptive pacing: yield between background chunks so active WASAPI audio never stutters
+                ct.WaitHandle.WaitOne(workedOnActive ? 20 : 40);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -1489,50 +1497,6 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
         }
     }
 
-    private static bool NeedsSeparation(TrackBuffer track, string desiredMode)
-    {
-        if (desiredMode == "dsp") return false;
-        if (track.SeparatedForMode != desiredMode) return true;
-        return !IsTrackFullySeparated(track);
-    }
-
-    private static bool IsTrackFullySeparated(TrackBuffer track)
-    {
-        byte[] st = track.ChunkState;
-        if (st.Length == 0) return false;
-        for (int i = 0; i < st.Length; i++)
-        {
-            if (st[i] != 2) return false;
-        }
-        return true;
-    }
-
-    private static void EnsureChunkLayout(TrackBuffer track, int chunkFrames, int stepFrames, string desiredMode, string modelHash8)
-    {
-        if (track.FromCache &&
-            track.SeparatedForMode == desiredMode &&
-            (string.IsNullOrEmpty(track.ModelHash8) || string.IsNullOrEmpty(modelHash8) || track.ModelHash8 == modelHash8) &&
-            IsTrackFullySeparated(track))
-        {
-            return;
-        }
-
-        int expectedChunks = Math.Max(1, (int)Math.Ceiling(track.TotalFrames / (double)stepFrames));
-        if (track.ChunkFrames != chunkFrames ||
-            track.StepFrames != stepFrames ||
-            track.ChunkState.Length != expectedChunks ||
-            track.SeparatedForMode != desiredMode)
-        {
-            track.ChunkFrames = chunkFrames;
-            track.StepFrames = stepFrames;
-            track.ChunkState = new byte[expectedChunks];
-            track.SeparatedForMode = desiredMode;
-            track.FromCache = false;
-            track.SavedInstToCache = false;
-            track.ModelHash8 = modelHash8;
-        }
-    }
-
     private void UpdateState()
     {
         if (!_enabled) { _state = "idle"; return; }
@@ -1540,12 +1504,9 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
 
         var track = _activeTrack;
         if (track == null) { _state = "idle"; return; }
-        if (_mode == "dsp" || (!_separator.IsLoaded && !track.FromCache)) { _state = "dsp_bridge"; return; }
+        if (_mode == "dsp" || (!_karaSep.IsLoaded && !track.FromCache)) { _state = "dsp_bridge"; return; }
 
-        int curChunk = track.StepFrames > 0
-            ? Math.Clamp((int)(Volatile.Read(ref _playFramePos) / track.StepFrames), 0, Math.Max(0, track.ChunkState.Length - 1))
-            : 0;
-        _state = (curChunk < track.ChunkState.Length && track.ChunkState[curChunk] == 2) ? "ai_active" : "dsp_bridge";
+        _state = track.Kara.IsReadyAt((int)Volatile.Read(ref _playFramePos)) ? "ai_active" : "dsp_bridge";
     }
 
     private void EmitStatus(bool force)
@@ -1717,7 +1678,7 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
                 }
                 else if (_pendingVocalDuckTransition)
                 {
-                    _smoothedVocalGain = 1.0f;
+                    ResetSmoothedGainsToUnity();
                     _vocalDuckFramesRemaining = 1.15f * sr;
                     _pendingVocalDuckTransition = false;
                 }
@@ -1745,22 +1706,26 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
         }
 
         short[] orig = track.OriginalPcm16;
-        short[] inst = track.InstrumentalPcm16;
-        byte[] chunkStates = track.ChunkState;
+        StemLane karaLane = track.Kara;
+        StemLane? instLane = track.Inst;
+        short[] kara = karaLane.Pcm16;
+        short[]? inst = instLane?.Pcm16;
         int totalFrames = track.TotalFrames;
-        int chunkFrames = track.ChunkFrames;
-        int stepFrames = Math.Max(1, track.StepFrames);
-        bool allowAi = _mode != "dsp" && (_separator.IsLoaded || track.FromCache);
+        bool allowAi = _mode != "dsp" && (_karaSep.IsLoaded || track.FromCache);
+        bool allowInst = allowAi && instLane != null && inst != null && inst.Length == orig.Length;
 
         float invSr = 1f / sr;
         float smoothStep = 55f * invSr;
-        double duckSmoothStep = 1.6 * invSr;
+        float duckSmoothStep = 1.6f * invSr;
         float crossStep = 28f * invSr;
         float seekFadeStep = 110f * invSr;
         float playFadeOutStep = invSr / 0.025f; // ~25 ms cosine pause fade
         float playFadeInStep = invSr / 0.025f;  // ~25 ms cosine resume fade
         float handoffStep = invSr / MathF.Max(0.02f, _handoffRampSec);
         double frameStep = ((double)TidalStreamFetcher.TargetSampleRate / sr) * _rateMultiplier;
+        float targetLead = _targetLeadGain;
+        float targetBacking = _targetBackingGain;
+        float targetInst = _targetInstGain;
 
         for (int i = 0; i < stereoFrames; i++)
         {
@@ -1791,16 +1756,22 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
 
             if (_disablingFadeOut)
             {
-                _smoothedVocalGain += (1.0f - _smoothedVocalGain) * (float)duckSmoothStep;
-            }
-            else if (_vocalDuckFramesRemaining > 0f)
-            {
-                _vocalDuckFramesRemaining -= 1f;
-                _smoothedVocalGain += (_targetVocalGain - _smoothedVocalGain) * (float)duckSmoothStep;
+                // Melt every stem back to unity (= original mix) while fading out
+                _smoothedLeadGain += (1.0f - _smoothedLeadGain) * duckSmoothStep;
+                _smoothedBackingGain += (1.0f - _smoothedBackingGain) * duckSmoothStep;
+                _smoothedInstGain += (1.0f - _smoothedInstGain) * duckSmoothStep;
             }
             else
             {
-                _smoothedVocalGain += (_targetVocalGain - _smoothedVocalGain) * smoothStep;
+                float step = smoothStep;
+                if (_vocalDuckFramesRemaining > 0f)
+                {
+                    _vocalDuckFramesRemaining -= 1f;
+                    step = duckSmoothStep;
+                }
+                _smoothedLeadGain += (targetLead - _smoothedLeadGain) * step;
+                _smoothedBackingGain += (targetBacking - _smoothedBackingGain) * step;
+                _smoothedInstGain += (targetInst - _smoothedInstGain) * step;
             }
 
             _smoothedMasterVolume += (_targetMasterVolume - _smoothedMasterVolume) * smoothStep;
@@ -1818,17 +1789,20 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
             float origL = CubicSample(orig, f0, totalFrames, 0, frac);
             float origR = CubicSample(orig, f0, totalFrames, 1, frac);
 
-            int chunkIdx = chunkStates.Length > 0 ? Math.Clamp(f0 / stepFrames, 0, chunkStates.Length - 1) : 0;
-            bool aiReady = allowAi && chunkStates.Length > 0 && (
-                chunkStates[chunkIdx] == 2 ||
-                (chunkIdx > 0 && chunkStates[chunkIdx - 1] == 2 && f0 < (chunkIdx - 1) * stepFrames + chunkFrames)
-            );
+            bool aiReady = allowAi && karaLane.IsReadyAt(f0);
             _aiCrossfade = aiReady
                 ? MathF.Min(1f, _aiCrossfade + crossStep)
                 : MathF.Max(0f, _aiCrossfade - crossStep);
 
+            bool instReady = aiReady && allowInst && instLane!.IsReadyAt(f0);
+            _instCrossfade = instReady
+                ? MathF.Min(1f, _instCrossfade + crossStep)
+                : MathF.Max(0f, _instCrossfade - crossStep);
+
             float outL, outR;
-            float vocalGain = _smoothedVocalGain;
+            float gLead = _smoothedLeadGain;
+            float gBacking = _smoothedBackingGain;
+            float gInst = _smoothedInstGain;
 
             if (_mode == "dsp")
             {
@@ -1838,31 +1812,42 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
                     _wasInAiMode = false;
                 }
                 _dsp.ProcessSample(origL, origR, out float dspOrigL, out float dspOrigR, out float dspInstL, out float dspInstR);
-                outL = dspInstL + vocalGain * (dspOrigL - dspInstL);
-                outR = dspInstR + vocalGain * (dspOrigR - dspInstR);
-            }
-            else if (aiReady && _aiCrossfade >= 0.999f)
-            {
-                // Steady AI path: zero FFT work inside real-time audio callback!
-                _wasInAiMode = true;
-                float aiInstL = CubicSample(inst, f0, totalFrames, 0, frac);
-                float aiInstR = CubicSample(inst, f0, totalFrames, 1, frac);
-
-                outL = aiInstL + vocalGain * (origL - aiInstL);
-                outR = aiInstR + vocalGain * (origR - aiInstR);
+                outL = dspInstL + gLead * (dspOrigL - dspInstL);
+                outR = dspInstR + gLead * (dspOrigR - dspInstR);
             }
             else if (aiReady && _aiCrossfade > 0.001f)
             {
-                // Smooth cosine fade-in from original full mix to AI stem (never metallic DSP bridge!)
+                // Steady 3-stem AI path: zero FFT work inside the real-time audio callback
                 _wasInAiMode = true;
-                float aiInstL = CubicSample(inst, f0, totalFrames, 0, frac);
-                float aiInstR = CubicSample(inst, f0, totalFrames, 1, frac);
-                float aiMixL = aiInstL + vocalGain * (origL - aiInstL);
-                float aiMixR = aiInstR + vocalGain * (origR - aiInstR);
+                float kL = CubicSample(kara, f0, totalFrames, 0, frac);
+                float kR = CubicSample(kara, f0, totalFrames, 1, frac);
 
-                float alpha = 0.5f - 0.5f * MathF.Cos(_aiCrossfade * MathF.PI);
-                outL = origL * (1f - alpha) + aiMixL * alpha;
-                outR = origR * (1f - alpha) + aiMixR * alpha;
+                // Until the lazy Inst_HQ_3 chunk lands, Instrumental falls back to K (backing rides the inst fader)
+                float iL = kL, iR = kR;
+                if (_instCrossfade > 0.001f)
+                {
+                    float aiIL = CubicSample(inst!, f0, totalFrames, 0, frac);
+                    float aiIR = CubicSample(inst!, f0, totalFrames, 1, frac);
+                    float beta = _instCrossfade >= 0.999f ? 1f : 0.5f - 0.5f * MathF.Cos(_instCrossfade * MathF.PI);
+                    iL = kL + (aiIL - kL) * beta;
+                    iR = kR + (aiIR - kR) * beta;
+                }
+
+                float aiMixL = StemMixer.Mix(origL, kL, iL, gLead, gBacking, gInst);
+                float aiMixR = StemMixer.Mix(origR, kR, iR, gLead, gBacking, gInst);
+
+                if (_aiCrossfade >= 0.999f)
+                {
+                    outL = aiMixL;
+                    outR = aiMixR;
+                }
+                else
+                {
+                    // Smooth cosine fade-in from original full mix to AI stems (never metallic DSP bridge!)
+                    float alpha = 0.5f - 0.5f * MathF.Cos(_aiCrossfade * MathF.PI);
+                    outL = origL * (1f - alpha) + aiMixL * alpha;
+                    outR = origR * (1f - alpha) + aiMixR * alpha;
+                }
             }
             else
             {
@@ -1906,13 +1891,13 @@ internal sealed class DualStemEngine : IWaveProvider, IDisposable
         try { _shutdownCts.Cancel(); } catch { }
         try { _loadCts?.Cancel(); } catch { }
         try { _preloadCts?.Cancel(); } catch { }
-        try { _modeSwitchCts?.Cancel(); } catch { }
         try { _disableStopCts?.Cancel(); } catch { }
         WakeWorker();
         _muter.EnsureUnmuted();
         StopOutput();
         try { _workerThread?.Join(1500); } catch { }
-        _separator.Dispose();
+        _karaSep.Dispose();
+        _instSep.Dispose();
         _muter.Dispose();
         _shutdownCts.Dispose();
     }

@@ -24,8 +24,9 @@ internal static class Program
         bool installStartup = Array.Exists(args, a => a.Equals("--install-startup", StringComparison.OrdinalIgnoreCase));
         bool uninstallStartup = Array.Exists(args, a => a.Equals("--uninstall-startup", StringComparison.OrdinalIgnoreCase));
         bool prefetchModels = Array.Exists(args, a => a.Equals("--prefetch-models", StringComparison.OrdinalIgnoreCase));
+        bool benchmark = Array.Exists(args, a => a.Equals("--benchmark", StringComparison.OrdinalIgnoreCase));
 
-        Logger.ConfigureConsole(showConsole || selfTest || installStartup || uninstallStartup || prefetchModels);
+        Logger.ConfigureConsole(showConsole || selfTest || installStartup || uninstallStartup || prefetchModels || benchmark);
 
         if (installStartup)
         {
@@ -42,6 +43,10 @@ internal static class Program
         if (selfTest)
         {
             return await RunSelfTestAsync();
+        }
+        if (benchmark)
+        {
+            return await RunBenchmarkAsync();
         }
 
         // Auto-register Windows startup on first interactive launch unless --no-startup is passed
@@ -81,6 +86,12 @@ internal static class Program
             e.Cancel = true;
             try { cts.Cancel(); } catch { }
         };
+
+        // Downloads (models, FP16 variants, vendor EPs) show a small progress window in daemon mode
+        DownloadNotifier.Enabled = true;
+
+        // Register Windows ML EPs early; certified vendor EPs missing on this PC download in the background
+        _ = AcceleratorSelector.InitializeAsync();
 
         Logger.Info($"karaoke-engine starting on ws://127.0.0.1:{DefaultPort}/control");
         await server.RunAsync(cts.Token);
@@ -148,6 +159,26 @@ internal static class Program
         return 0;
     }
 
+    /// <summary>--benchmark: re-runs the per-PC backend benchmark (after a driver or hardware change) and prints the ranking.</summary>
+    private static async Task<int> RunBenchmarkAsync()
+    {
+        if (!ModelCatalog.IsModelInstalled("karaoke"))
+        {
+            Console.WriteLine("KARA_2 is not installed; run --prefetch-models first.");
+            return 1;
+        }
+        Console.WriteLine("Waiting for Windows ML execution providers (first run downloads them)...");
+        await AcceleratorSelector.WaitForEpDownloadAsync(TimeSpan.FromMinutes(5));
+        await ModelCatalog.TryDownloadFp16ModelAsync("karaoke", CancellationToken.None);
+        await AcceleratorSelector.EnsureProfileAsync(force: true, CancellationToken.None);
+        Console.WriteLine("=== Backend ranking (one denoised KARA_2 chunk, batch 2) ===");
+        foreach (string line in AcceleratorSelector.DescribeProfile()) Console.WriteLine(line);
+        var pick = AcceleratorSelector.RankForLoad(useGpu: true).FirstOrDefault();
+        Console.WriteLine($"Selected: {(pick.Candidate != null ? pick.Candidate.Label + " (" + pick.Candidate.DeviceName + ")" : "CPU")}");
+        Console.WriteLine($"Saved to {AcceleratorSelector.ProfilePath}");
+        return 0;
+    }
+
     private static async Task<int> RunSelfTestAsync()
     {
         Console.WriteLine("=== karaoke-engine self-test ===");
@@ -208,7 +239,7 @@ internal static class Program
                 continue;
             }
 
-            bool loaded = await sep.EnsureLoadedAsync(testMode, useGpu: true, CancellationToken.None);
+            bool loaded = await sep.EnsureLoadedAsync(testMode, useGpu: true, CancellationToken.None, denoise: true);
             int frames = sep.GetExactChunkFrames();
             Console.WriteLine($"[ONNX:{testMode}] loaded={loaded} provider={sep.ActiveProvider} fp16={sep.IsFp16} chunkFrames={frames} ({frames / 44100.0:F2}s)");
 
@@ -253,6 +284,25 @@ internal static class Program
                     Console.WriteLine($"FAIL: Zero-GC or non-zero output check failed for {testMode}");
                     return 1;
                 }
+
+                // Denoise: digital silence must come out silent (raw MDX output carries a ~-70 dBFS hiss floor)
+                static double Rms(float[] v) { double a = 0; foreach (float x in v) a += x * x; return Math.Sqrt(a / Math.Max(1, v.Length)); }
+                float[] silence = new float[frames * 2];
+                float[] silentOut = new float[frames * 2];
+                sep.SeparateChunk(silence, frames, silentOut, denoise: false);
+                double rawFloorDb = 20 * Math.Log10(Rms(silentOut) + 1e-12);
+                sep.SeparateChunk(silence, frames, silentOut, denoise: true);
+                double dnFloorDb = 20 * Math.Log10(Rms(silentOut) + 1e-12);
+
+                var dnSw = Stopwatch.StartNew();
+                sep.SeparateChunk(dummyStereo, frames, outInst, denoise: true);
+                dnSw.Stop();
+                Console.WriteLine($"[ONNX:{testMode}] silence floor raw={rawFloorDb:F1} dBFS, denoised={dnFloorDb:F1} dBFS, denoise chunk={dnSw.Elapsed.TotalMilliseconds:F1} ms");
+                if (dnFloorDb > -100.0)
+                {
+                    Console.WriteLine($"FAIL: Denoise did not cancel the model noise floor for {testMode}");
+                    return 1;
+                }
             }
         }
 
@@ -290,6 +340,31 @@ internal static class Program
         finally
         {
             try { if (Directory.Exists(testCacheDir)) Directory.Delete(testCacheDir, recursive: true); } catch { }
+        }
+
+        // 5. Verify 3-stem mixer math: unity gains reproduce the original, and Inst is only needed when Backing != Instrumental
+        {
+            var mixRng = new Random(7);
+            float maxUnityErr = 0f;
+            float maxLazyErr = 0f;
+            var lazyGains = new StemGains(0.15f, 0.6f, 0.6f);
+            for (int n = 0; n < 100_000; n++)
+            {
+                float o = (float)(mixRng.NextDouble() * 2.0 - 1.0);
+                float k = (float)(mixRng.NextDouble() * 2.0 - 1.0);
+                float i = (float)(mixRng.NextDouble() * 2.0 - 1.0);
+                maxUnityErr = MathF.Max(maxUnityErr, MathF.Abs(StemMixer.Mix(o, k, i, 1f, 1f, 1f) - o));
+
+                float withInst = StemMixer.Mix(o, k, i, lazyGains.Lead, lazyGains.Backing, lazyGains.Instrumental);
+                float withoutInst = StemMixer.Mix(o, k, k, lazyGains.Lead, lazyGains.Backing, lazyGains.Instrumental);
+                maxLazyErr = MathF.Max(maxLazyErr, MathF.Abs(withInst - withoutInst));
+            }
+            Console.WriteLine($"[STEMS] unity maxErr={maxUnityErr:E3}, lazy (gB==gI) maxErr={maxLazyErr:E3}");
+            if (maxUnityErr > 1f / 32768f || maxLazyErr > 1f / 32768f || lazyGains.NeedsInstrumentalStem || !new StemGains(0f, 0f, 1f).NeedsInstrumentalStem)
+            {
+                Console.WriteLine("FAIL: 3-stem mixer reconstruction check failed");
+                return 1;
+            }
         }
 
         Console.WriteLine("SELF-TEST PASSED");

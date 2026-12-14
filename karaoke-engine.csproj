@@ -2,20 +2,28 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net9.0-windows</TargetFramework>
+    <TargetFramework>net9.0-windows10.0.19041.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
     <RootNamespace>KaraokeEngine</RootNamespace>
     <AssemblyName>karaoke-engine</AssemblyName>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Platforms>x64</Platforms>
-    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <Platforms>x64;ARM64</Platforms>
+    <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
+    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">win-x64</RuntimeIdentifier>
+    <!-- Windows ML: bundled ONNX Runtime (DirectML + CPU) plus the Windows EP catalog, which downloads certified
+         vendor EPs (NVIDIA TensorRT-RTX, Intel OpenVINO, Qualcomm QNN, AMD VitisAI) on the PCs that have the hardware.
+         Self-contained: no Windows App SDK runtime install needed. -->
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
     <PublishSingleFile>false</PublishSingleFile>
     <TieredPGO>true</TieredPGO>
     <OptimizationPreference>Speed</OptimizationPreference>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.20.1" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.ML" Version="2.7.2" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Base" Version="2.7.2" />
     <PackageReference Include="NAudio" Version="2.2.1" />
   </ItemGroup>
 

@@ -28,6 +28,8 @@ internal static class ModelCatalog
 
     private const string KaraokeUrl = "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR_MDXNET_KARA_2.onnx";
     private const string InstrumentalUrl = "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Inst_HQ_3.onnx";
+    // FP16 variants (made by Scripts/convert_fp16.py, fp16 I/O) for GPU/NPU backends: half the size, about 1.2-1.5x faster
+    private const string Fp16ReleaseBaseUrl = "https://github.com/itzzexcel/karaoke-engine/releases/download/models-fp16/";
     private const string MetadataUrl = "https://raw.githubusercontent.com/TRvlvr/application_data/main/mdx_model_data/model_data_new.json";
 
     public static string ModelsDirectory => Path.Combine(Logger.AppDirectory, "models");
@@ -205,6 +207,11 @@ internal static class ModelCatalog
 
         Logger.Info($"Downloading AI model '{Path.GetFileName(destPath)}' from {url}");
         onProgress(0f);
+        string friendly = instMode ? "Instrumental (Inst_HQ_3)" : "Karaoke (KARA_2)";
+        int job = DownloadNotifier.Begin($"Downloading {friendly} AI model",
+            instMode ? "Needed once to split backing vocals from the band" : "Needed once to separate the lead vocals");
+        try
+        {
 
         using var req = new HttpRequestMessage(HttpMethod.Get, url);
         using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
@@ -227,7 +234,9 @@ internal static class ModelCatalog
                 if (totalBytes > 0 && (DateTime.UtcNow - lastReport).TotalMilliseconds >= 120)
                 {
                     lastReport = DateTime.UtcNow;
-                    onProgress(Math.Clamp((float)totalRead / totalBytes, 0f, 0.99f));
+                    float frac = Math.Clamp((float)totalRead / totalBytes, 0f, 0.99f);
+                    onProgress(frac);
+                    DownloadNotifier.Report(job, frac, $"{frac:P0}  ·  {totalRead / 1048576.0:F1} of {totalBytes / 1048576.0:F1} MB");
                 }
             }
             await fs.FlushAsync(ct);
@@ -237,6 +246,90 @@ internal static class ModelCatalog
         File.Move(partPath, destPath);
         onProgress(1f);
         Logger.Info($"Model ready at {destPath}");
+        DownloadNotifier.End(job, $"AI model ready: {friendly}");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            DownloadNotifier.End(job, $"Download failed: {friendly}", ok: false);
+            throw;
+        }
+        finally
+        {
+            DownloadNotifier.End(job, null); // no-op when already ended
+        }
+        _ = TryDownloadFp16ModelAsync(mode, CancellationToken.None);
         return destPath;
+    }
+
+    private static readonly object _fp16Lock = new();
+    private static readonly Dictionary<string, Task<bool>> _fp16Downloads = new();
+
+    /// <summary>
+    /// Best-effort fetch of the FP16 variant, at most once per process and mode. FP32 stays installed: CPU
+    /// backends and the accelerator benchmark's accuracy reference need it.
+    /// </summary>
+    public static Task<bool> TryDownloadFp16ModelAsync(string mode, CancellationToken ct)
+    {
+        string normalized = string.Equals(mode, "instrumental", StringComparison.OrdinalIgnoreCase) ? "instrumental" : "karaoke";
+        lock (_fp16Lock)
+        {
+            if (HasFp16Model(normalized)) return Task.FromResult(true);
+            // Only PCs with a GPU or NPU backend run FP16; CPU-only machines keep FP32 and skip the download
+            if (!AcceleratorSelector.HasGpuOrNpu()) return Task.FromResult(false);
+            if (_fp16Downloads.TryGetValue(normalized, out var running)) return running;
+            var task = Task.Run(async () =>
+            {
+                string dest = GetFp16ModelPath(normalized);
+                string part = dest + ".part";
+                string url = Fp16ReleaseBaseUrl + Path.GetFileName(dest);
+                int job = 0;
+                try
+                {
+                    using var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+                    if (!resp.IsSuccessStatusCode)
+                    {
+                        Logger.Info($"No FP16 variant published for '{normalized}' ({(int)resp.StatusCode}); FP32 stays in use");
+                        return false;
+                    }
+                    string friendly = normalized == "instrumental" ? "Instrumental" : "Karaoke";
+                    job = DownloadNotifier.Begin($"Downloading FP16 {friendly} model",
+                        "Half the size and faster on your graphics card / NPU");
+                    long total = resp.Content.Headers.ContentLength ?? -1;
+                    await using (var net = await resp.Content.ReadAsStreamAsync(ct))
+                    await using (var fs = new FileStream(part, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+                    {
+                        byte[] buf = new byte[81920];
+                        long read = 0;
+                        int n;
+                        var last = DateTime.UtcNow;
+                        while ((n = await net.ReadAsync(buf, ct)) > 0)
+                        {
+                            await fs.WriteAsync(buf.AsMemory(0, n), ct);
+                            read += n;
+                            if (total > 0 && (DateTime.UtcNow - last).TotalMilliseconds >= 120)
+                            {
+                                last = DateTime.UtcNow;
+                                double frac = (double)read / total;
+                                DownloadNotifier.Report(job, frac, $"{frac:P0}  ·  {read / 1048576.0:F1} of {total / 1048576.0:F1} MB");
+                            }
+                        }
+                    }
+                    if (new FileInfo(part).Length < 1_000_000) { File.Delete(part); DownloadNotifier.End(job, null); return false; }
+                    File.Move(part, dest, overwrite: true);
+                    Logger.Info($"FP16 model ready at {dest}");
+                    DownloadNotifier.End(job, $"GPU-optimised {friendly} model ready");
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    DownloadNotifier.End(job, null); // optional download: FP32 keeps working, no error shown
+                    Logger.Warn($"FP16 model download failed for '{normalized}': {ex.Message}");
+                    try { if (File.Exists(part)) File.Delete(part); } catch { }
+                    return false;
+                }
+            }, ct);
+            _fp16Downloads[normalized] = task;
+            return task;
+        }
     }
 }

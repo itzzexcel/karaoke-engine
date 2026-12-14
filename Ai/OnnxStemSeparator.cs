@@ -63,6 +63,9 @@ internal sealed class OnnxStemSeparator : IDisposable
     private float[] _outputTensorBuf = Array.Empty<float>();
     private Float16[] _inputFp16Buf = Array.Empty<Float16>();
     private Float16[] _outputFp16Buf = Array.Empty<Float16>();
+    // Denoise pass: holds f(x) while the model runs on -x
+    private float[] _savedOutputBuf = Array.Empty<float>();
+    private Float16[] _savedOutputFp16Buf = Array.Empty<Float16>();
     private float[] _padL = Array.Empty<float>();
     private float[] _padR = Array.Empty<float>();
     private float[] _olaOutL = Array.Empty<float>();
@@ -88,14 +91,20 @@ internal sealed class OnnxStemSeparator : IDisposable
     public string LoadedMode => _loadedMode;
     public string LoadedModelHash8 { get; private set; } = "";
 
-    public async Task<bool> EnsureLoadedAsync(string mode, bool useGpu, CancellationToken ct)
+    /// <summary>Session batch: 2 when denoise is on, so f(x) and f(-x) run as one inference call.</summary>
+    public int LoadedBatch { get; private set; } = 1;
+
+    public async Task<bool> EnsureLoadedAsync(string mode, bool useGpu, CancellationToken ct, bool denoise = false)
     {
         string normalizedMode = string.Equals(mode, "instrumental", StringComparison.OrdinalIgnoreCase)
             ? "instrumental"
             : "karaoke";
+        int batch = denoise ? 2 : 1;
 
         lock (_sync)
         {
+            // Any batch is fine: batch 1 denoises with two calls, batch 2 zeroes slot 1 without denoise. A denoise
+            // toggle must not rebuild sessions (TensorRT: seconds, VRAM doubled while both lanes reload).
             if (_session != null && _loadedMode == normalizedMode && _loadedWithGpu == useGpu)
             {
                 return true;
@@ -121,48 +130,58 @@ internal sealed class OnnxStemSeparator : IDisposable
             string path = ModelCatalog.GetModelPath(normalizedMode);
             MdxModelSpec spec = await ModelCatalog.ResolveSpecAsync(path, normalizedMode, ct).ConfigureAwait(false);
             string hash8 = ModelCatalog.GetModelHash8(normalizedMode);
+            bool hasFp16 = ModelCatalog.HasFp16Model(normalizedMode)
+                && !string.Equals(Environment.GetEnvironmentVariable("KARAOKE_USE_FP16"), "0", StringComparison.Ordinal);
+
+            // First launch (or new hardware/EPs/model): benchmark every backend once; later loads read the saved ranking
+            try { await AcceleratorSelector.EnsureProfileAsync(force: false, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) { Logger.Warn($"Accelerator benchmark failed, using default order: {ex.Message}"); }
 
             InferenceSession? session = null;
             string providerName = "CPU";
             bool loadedFp16File = false;
 
-            if (useGpu)
-            {
-                bool preferFp16 = string.Equals(Environment.GetEnvironmentVariable("KARAOKE_USE_FP16"), "1", StringComparison.Ordinal);
-                if (preferFp16 && ModelCatalog.HasFp16Model(normalizedMode))
-                {
-                    string fp16Path = ModelCatalog.GetFp16ModelPath(normalizedMode);
-                    try
-                    {
-                        using var dmlOpts = CreateDmlSessionOptions();
-                        session = new InferenceSession(fp16Path, dmlOpts);
-                        providerName = "DirectML";
-                        loadedFp16File = true;
-                    }
-                    catch (Exception ex)
-                    {
-                        Logger.Warn($"DirectML FP16 initialization failed, retrying canonical FP32 on DirectML: {ex.Message}");
-                        session?.Dispose();
-                        session = null;
-                        loadedFp16File = false;
-                    }
-                }
+            if (!ModelCatalog.HasFp16Model(normalizedMode)) _ = ModelCatalog.TryDownloadFp16ModelAsync(normalizedMode, CancellationToken.None);
 
-                if (session == null)
+            foreach (var (cand, device) in AcceleratorSelector.RankForLoad(useGpu))
+            {
+                // FP16 first where the ranking says so; a missing or broken FP16 file falls back to FP32 on the same device
+                foreach (bool fp16 in cand.Fp16 && hasFp16 ? new[] { true, false } : new[] { false })
                 {
+                    var attempt = cand with { Fp16 = fp16 };
                     try
                     {
-                        using var dmlOpts = CreateDmlSessionOptions();
-                        session = new InferenceSession(path, dmlOpts);
-                        providerName = "DirectML";
+                        string modelPath = fp16 ? ModelCatalog.GetFp16ModelPath(normalizedMode) : path;
+                        session = AcceleratorSelector.CreateSession(modelPath, attempt, device, batch);
+
+                        // A model with a fixed batch of 1 ignores the batch_size override: use the two-call denoise
+                        int fixedBatch = session.InputMetadata.First().Value.Dimensions[0];
+                        if (fixedBatch > 0 && fixedBatch != batch)
+                        {
+                            session.Dispose();
+                            session = null;
+                            batch = fixedBatch;
+                            session = AcceleratorSelector.CreateSession(modelPath, attempt, device, batch);
+                        }
+
+                        // The benchmark only validates KARA_2; other models get a one-chunk finite/non-silent check
+                        if (normalizedMode != "karaoke" && !AcceleratorSelector.QuickSanityCheck(session, batch))
+                        {
+                            throw new InvalidOperationException("output failed the sanity check (NaN or silent)");
+                        }
+                        providerName = attempt.Label;
+                        loadedFp16File = fp16;
+                        break;
                     }
                     catch (Exception ex)
                     {
-                        Logger.Warn($"DirectML initialization failed, falling back to CPU: {ex.Message}");
+                        Logger.Warn($"{attempt.Label} initialization failed, trying next backend: {ex.Message.Split('\n')[0]}");
                         session?.Dispose();
                         session = null;
                     }
                 }
+                if (session != null) break;
             }
 
             if (session == null)
@@ -174,6 +193,7 @@ internal sealed class OnnxStemSeparator : IDisposable
                     GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
                     LogSeverityLevel = OrtLoggingLevel.ORT_LOGGING_LEVEL_ERROR,
                 };
+                cpuOpts.AddFreeDimensionOverrideByName("batch_size", batch);
                 session = new InferenceSession(path, cpuOpts);
                 providerName = "CPU";
                 loadedFp16File = false;
@@ -187,6 +207,7 @@ internal sealed class OnnxStemSeparator : IDisposable
                 _spec = spec;
                 _loadedMode = normalizedMode;
                 _loadedWithGpu = useGpu;
+                LoadedBatch = batch;
                 LoadedModelHash8 = hash8;
 
                 var inputMeta = session.InputMetadata.First();
@@ -194,7 +215,7 @@ internal sealed class OnnxStemSeparator : IDisposable
                 _outputName = session.OutputMetadata.Keys.FirstOrDefault() ?? "output";
                 _ioIsFp16 = inputMeta.Value.ElementDataType == TensorElementType.Float16;
                 IsFp16 = _ioIsFp16 || loadedFp16File;
-                ActiveProvider = providerName == "DirectML" && IsFp16 ? "DirectML FP16" : providerName;
+                ActiveProvider = providerName;
 
                 int[] dims = inputMeta.Value.Dimensions;
                 _dimF = dims.Length == 4 && dims[2] > 0 ? dims[2] : spec.DimF;
@@ -204,7 +225,7 @@ internal sealed class OnnxStemSeparator : IDisposable
 
                 _window = MixedRadixFft.CreatePeriodicHannWindow(_nFft);
                 AllocateWorkspaceLocked();
-                Logger.Info($"Loaded ONNX '{normalizedMode}' ({ActiveProvider}, #{hash8}) -> shape=[1,4,{_dimF},{_dimT}], n_fft={_nFft}, stem={spec.PrimaryStem}, comp={spec.Compensate}");
+                Logger.Info($"Loaded ONNX '{normalizedMode}' ({ActiveProvider}, #{hash8}) -> shape=[{batch},4,{_dimF},{_dimT}], n_fft={_nFft}, stem={spec.PrimaryStem}, comp={spec.Compensate}");
                 return true;
             }
         }
@@ -214,26 +235,13 @@ internal sealed class OnnxStemSeparator : IDisposable
         }
     }
 
-    private static SessionOptions CreateDmlSessionOptions()
-    {
-        var dmlOpts = new SessionOptions
-        {
-            EnableMemoryPattern = false,
-            ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
-            GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
-            LogSeverityLevel = OrtLoggingLevel.ORT_LOGGING_LEVEL_ERROR,
-        };
-        dmlOpts.AppendExecutionProvider_DML(0);
-        return dmlOpts;
-    }
-
     private void AllocateWorkspaceLocked()
     {
         DisposeOrtBindingsLocked();
 
         int nSamples = (_dimT - 1) * _hopLength;
         int paddedLen = nSamples + _nFft;
-        int tensorLen = 4 * _dimF * _dimT;
+        int tensorLen = LoadedBatch * 4 * _dimF * _dimT;
 
         _padL = new float[paddedLen];
         _padR = new float[paddedLen];
@@ -264,7 +272,7 @@ internal sealed class OnnxStemSeparator : IDisposable
             _workers[w] = new StftWorkerSlot(_nFft, paddedLen);
         }
 
-        long[] shape = { 1L, 4L, _dimF, _dimT };
+        long[] shape = { LoadedBatch, 4L, _dimF, _dimT };
         _runOptions = new RunOptions();
         if (_ioIsFp16)
         {
@@ -272,6 +280,8 @@ internal sealed class OnnxStemSeparator : IDisposable
             _outputTensorBuf = Array.Empty<float>();
             _inputFp16Buf = new Float16[tensorLen];
             _outputFp16Buf = new Float16[tensorLen];
+            _savedOutputBuf = Array.Empty<float>();
+            _savedOutputFp16Buf = LoadedBatch == 1 ? new Float16[tensorLen] : Array.Empty<Float16>();
             _inputOrtValue = OrtValue.CreateTensorValueFromMemory(_inputFp16Buf, shape);
             _outputOrtValue = OrtValue.CreateTensorValueFromMemory(_outputFp16Buf, shape);
         }
@@ -281,6 +291,8 @@ internal sealed class OnnxStemSeparator : IDisposable
             _outputFp16Buf = Array.Empty<Float16>();
             _inputTensorBuf = new float[tensorLen];
             _outputTensorBuf = new float[tensorLen];
+            _savedOutputBuf = LoadedBatch == 1 ? new float[tensorLen] : Array.Empty<float>();
+            _savedOutputFp16Buf = Array.Empty<Float16>();
             _inputOrtValue = OrtValue.CreateTensorValueFromMemory(_inputTensorBuf, shape);
             _outputOrtValue = OrtValue.CreateTensorValueFromMemory(_outputTensorBuf, shape);
         }
@@ -299,7 +311,8 @@ internal sealed class OnnxStemSeparator : IDisposable
     public bool SeparateChunk(
         ReadOnlySpan<short> stereoPcm16Interleaved,
         int validStereoFrames,
-        Span<short> instrumentalPcm16Out)
+        Span<short> instrumentalPcm16Out,
+        bool denoise = false)
     {
         lock (_sync)
         {
@@ -320,7 +333,7 @@ internal sealed class OnnxStemSeparator : IDisposable
                 _padR[halfFft + i] = stereoPcm16Interleaved[i * 2 + 1] * Inv32768;
             }
 
-            RunCoreLocked(framesToCopy);
+            RunCoreLocked(framesToCopy, denoise);
 
             float comp = _spec.Compensate;
             bool primaryIsVocals = string.Equals(_spec.PrimaryStem, "Vocals", StringComparison.OrdinalIgnoreCase);
@@ -349,7 +362,8 @@ internal sealed class OnnxStemSeparator : IDisposable
     public bool SeparateChunk(
         ReadOnlySpan<float> stereoInterleaved,
         int validStereoFrames,
-        Span<float> instrumentalInterleavedOut)
+        Span<float> instrumentalInterleavedOut,
+        bool denoise = false)
     {
         lock (_sync)
         {
@@ -370,7 +384,7 @@ internal sealed class OnnxStemSeparator : IDisposable
                 _padR[halfFft + i] = stereoInterleaved[i * 2 + 1];
             }
 
-            RunCoreLocked(framesToCopy);
+            RunCoreLocked(framesToCopy, denoise);
 
             float comp = _spec.Compensate;
             bool primaryIsVocals = string.Equals(_spec.PrimaryStem, "Vocals", StringComparison.OrdinalIgnoreCase);
@@ -409,7 +423,7 @@ internal sealed class OnnxStemSeparator : IDisposable
         return float.IsFinite(v) ? v : 0f;
     }
 
-    private void RunCoreLocked(int framesToCopy)
+    private void RunCoreLocked(int framesToCopy, bool denoise)
     {
         int nSamples = (_dimT - 1) * _hopLength;
         int halfFft = _nFft / 2;
@@ -502,8 +516,56 @@ internal sealed class OnnxStemSeparator : IDisposable
             }
         });
 
-        // Zero-allocation DirectML GPU inference directly between prebound OrtValues
+        // UVR-style denoise: stem = (f(x) - f(-x)) / 2. MDX-Net emits an input-independent hiss floor
+        // (~-70 dBFS, strongest at 8-14 kHz) that is audible in quiet passages; it cancels here while the
+        // stem itself is kept. The STFT is linear, so -x is just the negated input tensor.
+        int len = 4 * ftStride;
+        if (LoadedBatch == 2)
+        {
+            // Batch slot 1 holds -x: one inference call computes f(x) and f(-x) together.
+            // Without denoise, slot 1 stays zero and its output is ignored.
+            if (ioIsFp16)
+            {
+                if (denoise) for (int i = 0; i < len; i++) inFp16[len + i] = new Float16((ushort)(inFp16[i].value ^ 0x8000));
+                else Array.Clear(inFp16, len, len);
+            }
+            else
+            {
+                if (denoise) for (int i = 0; i < len; i++) inBuf[len + i] = -inBuf[i];
+                else Array.Clear(inBuf, len, len);
+            }
+        }
+
+        // Zero-allocation inference directly between prebound OrtValues
         _session!.Run(_runOptions!, _inputNames, _inputValues, _outputNames, _outputValues);
+
+        if (denoise && LoadedBatch == 2)
+        {
+            if (ioIsFp16)
+                for (int i = 0; i < len; i++) outFp16[i] = FloatToFp16(0.5f * (Fp16ToFloat(outFp16[i]) - Fp16ToFloat(outFp16[len + i])));
+            else
+                for (int i = 0; i < len; i++) outBuf[i] = 0.5f * (outBuf[i] - outBuf[len + i]);
+        }
+        else if (denoise)
+        {
+            // Batch-1 session (loaded before denoise was switched on): run -x as a second call
+            if (ioIsFp16)
+            {
+                Float16[] saved = _savedOutputFp16Buf;
+                Array.Copy(outFp16, saved, len);
+                for (int i = 0; i < len; i++) inFp16[i] = new Float16((ushort)(inFp16[i].value ^ 0x8000));
+                _session.Run(_runOptions!, _inputNames, _inputValues, _outputNames, _outputValues);
+                for (int i = 0; i < len; i++) outFp16[i] = FloatToFp16(0.5f * (Fp16ToFloat(saved[i]) - Fp16ToFloat(outFp16[i])));
+            }
+            else
+            {
+                float[] saved = _savedOutputBuf;
+                Array.Copy(outBuf, saved, len);
+                for (int i = 0; i < len; i++) inBuf[i] = -inBuf[i];
+                _session.Run(_runOptions!, _inputNames, _inputValues, _outputNames, _outputValues);
+                for (int i = 0; i < len; i++) outBuf[i] = 0.5f * (saved[i] - outBuf[i]);
+            }
+        }
 
         // Parallel Inverse STFT into disjoint worker OLA scratch buffers
         Parallel.For(0, workerCount, parallelOpts, w =>
@@ -652,6 +714,7 @@ internal sealed class OnnxStemSeparator : IDisposable
             _session = null;
             _loadedMode = "";
             LoadedModelHash8 = "";
+            LoadedBatch = 1;
             IsFp16 = false;
             _ioIsFp16 = false;
             ActiveProvider = "DSP";
@@ -659,6 +722,8 @@ internal sealed class OnnxStemSeparator : IDisposable
             _outputTensorBuf = Array.Empty<float>();
             _inputFp16Buf = Array.Empty<Float16>();
             _outputFp16Buf = Array.Empty<Float16>();
+            _savedOutputBuf = Array.Empty<float>();
+            _savedOutputFp16Buf = Array.Empty<Float16>();
             _padL = Array.Empty<float>();
             _padR = Array.Empty<float>();
             _olaOutL = Array.Empty<float>();

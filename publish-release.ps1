@@ -1,19 +1,24 @@
 param(
-    [switch]$IncludeModels
+    [switch]$IncludeModels,
+    # arm64: native build for Snapdragon X PCs (the Qualcomm QNN NPU backend cannot load into an emulated x64 process)
+    [ValidateSet("x64", "arm64")]
+    [string]$Arch = "x64"
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$OutDir = Join-Path $Root "dist\karaoke-engine-win-x64"
-$ZipLite = Join-Path $Root "dist\karaoke-engine-win-x64.zip"
-$ZipFull = Join-Path $Root "dist\karaoke-engine-win-x64-full-models.zip"
+$Rid = "win-$Arch"
+$OutDir = Join-Path $Root "dist\karaoke-engine-$Rid"
+$ZipLite = Join-Path $Root "dist\karaoke-engine-$Rid.zip"
+$ZipFull = Join-Path $Root "dist\karaoke-engine-$Rid-full-models.zip"
 
-Write-Host "=== Publishing karaoke-engine (Self-Contained win-x64 Release) ===" -ForegroundColor Cyan
+Write-Host "=== Publishing karaoke-engine (Self-Contained $Rid Release) ===" -ForegroundColor Cyan
 if (Test-Path $OutDir) { Remove-Item $OutDir -Recurse -Force }
 
 dotnet publish "$Root\karaoke-engine.csproj" `
     -c Release `
-    -r win-x64 `
+    -r $Rid `
+    -p:Platform=$(if ($Arch -eq "arm64") { "ARM64" } else { "x64" }) `
     --self-contained true `
     -p:DebugType=None `
     -p:DebugSymbols=false `
@@ -21,8 +26,8 @@ dotnet publish "$Root\karaoke-engine.csproj" `
 
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed" }
 
-# Remove unnecessary .pdb / .xml files if any came from dependencies
-Get-ChildItem $OutDir -Include *.pdb, *.xml -Recurse | Remove-Item -Force -ErrorAction SilentlyContinue
+# Remove unnecessary .pdb / .xml / import-lib files and the DirectML debug layer if any came from dependencies
+Get-ChildItem $OutDir -Include *.pdb, *.xml, *.lib, DirectML.Debug.dll -Recurse | Remove-Item -Force -ErrorAction SilentlyContinue
 
 if (Test-Path $ZipLite) { Remove-Item $ZipLite -Force }
 Compress-Archive -Path "$OutDir\*" -DestinationPath $ZipLite -CompressionLevel Optimal
