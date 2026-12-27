@@ -103,12 +103,28 @@ internal static class Program
         try
         {
             string marker = Path.Combine(Logger.AppDirectory, ".startup_registered");
-            if (File.Exists(marker)) return;
+            if (File.Exists(marker))
+            {
+                UpgradeStartupEntry();
+                return;
+            }
             ConfigureWindowsStartup(enable: true);
             Directory.CreateDirectory(Logger.AppDirectory);
             File.WriteAllText(marker, DateTime.UtcNow.ToString("O"));
         }
         catch { }
+    }
+
+    // Older versions registered the bare .exe, which Windows opens in a visible console window at logon.
+    // A missing entry means the user removed it, so it stays removed.
+    private static void UpgradeStartupEntry()
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(RunRegistryKey);
+        if (key?.GetValue(RunValueName) is string command &&
+            !command.Contains(StartupLauncher.ScriptPath, StringComparison.OrdinalIgnoreCase))
+        {
+            ConfigureWindowsStartup(enable: true);
+        }
     }
 
     private static int ConfigureWindowsStartup(bool enable)
@@ -123,12 +139,13 @@ internal static class Program
 
             if (enable)
             {
-                key.SetValue(RunValueName, $"\"{exePath}\"");
+                key.SetValue(RunValueName, StartupLauncher.Install(exePath));
                 Logger.Info($"Registered karaoke-engine in Windows startup: \"{exePath}\"");
             }
             else
             {
                 key.DeleteValue(RunValueName, throwOnMissingValue: false);
+                StartupLauncher.Uninstall();
                 Logger.Info("Removed karaoke-engine from Windows startup.");
             }
             return 0;

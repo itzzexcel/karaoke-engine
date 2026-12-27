@@ -22,7 +22,7 @@ Real-time **Apple Music Sing**-style AI vocal separation & vocal level control b
 - **Stem Denoise (on by default)**: MDX-Net models emit a faint hiss floor (~-70 dBFS, strongest at 8-14 kHz) even on silent input, audible as static in quiet passages. Each chunk is run on `x` and `-x` (as one batch-2 inference call) and combined as `(f(x) - f(-x)) / 2` (UVR's denoise), which cancels it. Costs about 1.3x inference; toggle with `config.denoise`. Denoised stems are cached under a separate key (`<hash>dn`).
 - **Smooth Gradual Crossfades & Vocal Melt**: Keeps original Tidal audio playing cleanly while preparing uncached tracks, then performs a 650 ms cosine crossfade and a 1.15 s gradual vocal fade-out into the AI stem.
 - **Persistent Zero-Copy Disk Cache (`KRK1`)**: Caches separated PCM16 stems in `%LOCALAPPDATA%\karaoke-engine\cache\` (configurable LRU quota, default `2 GB`) so replayed songs switch in `< 20 ms` with `0%` GPU load.
-- **Silent Background Daemon + Auto-Startup**: Runs invisibly in the background on `ws://127.0.0.1:5445/control` and automatically registers in Windows Startup (`HKCU\...\Run`) on first launch.
+- **Silent Background Daemon + Auto-Startup**: Runs invisibly in the background on `ws://127.0.0.1:5445/control` and automatically registers in Windows Startup (`HKCU\...\Run`) on first launch. The entry runs `%LOCALAPPDATA%\karaoke-engine\startup.ps1`, which starts the engine with a hidden window.
 
 ---
 
